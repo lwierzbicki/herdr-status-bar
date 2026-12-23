@@ -41,7 +41,8 @@ PY
 fi
 
 rm -f "$DEST_DIR/agent_usage.py" "$DEST_DIR/statusline-wrapper.sh" \
-      "$DEST_DIR/statusline-original.sh" "$DEST_DIR/statusline-original.json"
+      "$DEST_DIR/statusline-original.sh" "$DEST_DIR/statusline-original.json" \
+      "$DEST_DIR/alibaba-session.json" "$DEST_DIR/alibaba-session.json.lock" "$DEST_DIR/alibaba-session.json.tmp"
 rmdir "$DEST_DIR" 2>/dev/null && note "removed: $DEST_DIR" || note "kept: $DEST_DIR (not empty)"
 
 HERDR="${HERDR_BIN_PATH:-herdr}"

@@ -1,14 +1,14 @@
 # herdr-status-bar
 
-Claude Code, Codex, Grok, OpenCode Go, and z.ai plan-limit usage in the [herdr](https://herdr.dev) tab bar. Claude and Codex are read from local files. Grok, OpenCode Go, and z.ai make one cached quota call each.
+Claude Code, Codex, Grok, OpenCode Go, z.ai, and Alibaba Token Plan plan-limit usage in the [herdr](https://herdr.dev) tab bar. Claude and Codex are read from local files. Grok, OpenCode Go, z.ai, and Alibaba make one cached quota call each.
 
 ```
-claude 31%/94% │ codex 47%/27% │ grok -/8% │ go 12%/40% │ zai 12%/40%
+claude 31%/94% │ codex 47%/27% │ grok -/8% │ go 12%/40% │ zai 12%/40% │ ali 5%/22%
 ```
 
 **All numbers are percent used, not percent left.** `31%/94%` means 31% of the 5-hour limit and 94% of the weekly limit are already used. Codex's `/status` reports the opposite (percent left): "23% left" there shows here as 77%.
 
-Each segment is 5-hour / weekly, except Grok, which is a single weekly credits window (`-/8%`). There is no gauge: five providers with one did not fit the tab row, and herdr cuts the end of the status area, which hid the last segment. A window whose reset time has passed shows 0%, even before the agent reports fresh numbers. `*` after a value means stale data (Claude or a quota cache older than 6 h, Codex older than 24 h). A provider with no data, or set to `false` in the config, is omitted.
+Each segment is 5-hour / weekly, except Grok, which is a single weekly credits window (`-/8%`), and Alibaba, which shows its 5-hour / weekly windows and falls back to the monthly window when no weekly value is reported. There is no gauge: it made the row too long, and herdr cuts the end of the status area, which hid the last segment. A window whose reset time has passed shows 0%, even before the agent reports fresh numbers. `*` after a value means stale data (Claude or a quota cache older than 6 h, Codex older than 24 h). A provider with no data, or set to `false` in the config, is omitted.
 
 ## Data sources
 
@@ -17,8 +17,9 @@ Each segment is 5-hour / weekly, except Grok, which is a single weekly credits w
 - **Grok:** one GET to the Grok CLI billing endpoint. The token comes from `~/.grok/auth.json` when the Grok CLI is logged in, otherwise from the `xai` OAuth entry in `~/.local/share/opencode/auth.json` (the xAI subscription used through OpenCode). The segment is the weekly credits percent (`-/8%`). No token means the segment is omitted.
 - **OpenCode Go** (`go`): one GET to `https://opencode.ai/zen/go/v1/usage`, using the `opencode-go` key in `~/.local/share/opencode/auth.json` (`XDG_DATA_HOME` is honored). The segment is the 5-hour / weekly windows; the monthly window is not shown.
 - **z.ai** (`zai`): one GET to `https://api.z.ai/api/monitor/usage/quota/limit`, using the `zai-coding-plan` key in the same OpenCode auth file. The segment is the Coding Plan 5-hour / weekly windows. No key means the segment is omitted.
+- **Alibaba Token Plan** (`ali`, international site only): Token Plan usage sits behind the Alibaba Cloud (Bailian) console gateway, so the `sk-sp-` model key in OpenCode's auth file cannot query it. The widget calls the gateway directly with a console token from `~/.config/herdr/agent-usage/alibaba-session.json` (mode 0600). Sign in once with `~/.config/herdr/agent-usage/agent_usage.py alibaba-login`: it prints an Alibaba Cloud sign-in URL (and opens a browser unless `--no-open`), catches the OAuth PKCE callback on `127.0.0.1`, and saves the session. On a machine whose browser cannot reach that port, use `--manual` and paste the URL the browser fails to load. If the [Bailian CLI](https://help.aliyun.com/zh/model-studio/token-plan-overview) (`bl`) is already logged in, `agent_usage.py alibaba-import-bl` copies its session instead, after which `bl` is not needed. When the console token expires, the widget refreshes the OAuth token, exchanges it for STS keys, and mints a new console token (ACS3-signed `GenerateCLIAccessToken`), the same chain `bl` uses, under a file lock. The OAuth client is the Bailian CLI's public PKCE client, so a change on Alibaba's side can break login. `ALIBABA_TOKEN_PLAN_FETCH_CMD` supplies JSON directly instead. No session (or a failing call) omits the segment.
 
-Quota responses are cached for 5 minutes in `~/.config/herdr/agent-usage/quota-cache.json` (mode 0600, percents and reset times only — never the token). A failed refresh keeps the last cache. The quota calls run in parallel and time out at 2 seconds, so a tick stays inside herdr's 5 second limit. The token is sent as a header, not as a command argument.
+Quota responses are cached for 5 minutes in `~/.config/herdr/agent-usage/quota-cache.json` (mode 0600, percents and reset times only — never the token). A failed refresh keeps the last cache. The quota calls run in parallel and time out at 2 seconds (Alibaba gets a 4.5 second budget, because a console-token refresh is four sequential calls to Singapore, about 4 seconds measured; a refresh cut off by the budget saves its progress and finishes on the next tick); a tick stays inside herdr's 5 second limit. The token is sent as a header, not as a command argument.
 
 ## How consumption is taken
 
@@ -29,6 +30,7 @@ Every number is percent already used of that window's plan limit. The widget doe
 - **Grok** GETs `https://cli-chat-proxy.grok.com/v1/billing?format=credits` with the login token in the `Authorization` header and `x-xai-token-auth: xai-grok-cli`. Consumption is `config.creditUsagePercent`. If that field is missing, it is `onDemandUsed.val / onDemandCap.val * 100`. There is no 5-hour window, so that slot is `-`. The token is `key` from `~/.grok/auth.json`, or, if that file is absent, `access` from the `xai` entry in OpenCode's `auth.json`. An `expires` value above 1e12 is treated as milliseconds.
 - **OpenCode Go** GETs `https://opencode.ai/zen/go/v1/usage` with `Authorization: Bearer` and the `opencode-go` key. `usage.rolling` is the 5-hour window and `usage.weekly` is the weekly window. `usage.monthly` is ignored. A window's percent is the first of `usedPercent`, `usagePercent`, `percentUsed`, `percent`, or `utilization`; if none of those is set, it is `used / limit * 100`. A passed `resetsAt` is shown as 0%.
 - **z.ai** GETs `https://api.z.ai/api/monitor/usage/quota/limit` with `Authorization: Bearer` and the `zai-coding-plan` key. A response that is not `success: true` is ignored. `data.limits[]` entries of type `CREDIT_LIMIT` or `TOKENS_LIMIT` are kept; `TIME_LIMIT` is ignored. `unit` 3 and `number` 5 is the 5-hour window; `unit` 6 and `number` 1 is the weekly window. When `usage` is positive, the percent is `currentValue / usage * 100`; otherwise it is `percentage`. A positive amount that would round to 0% keeps the reported `percentage`, or 1% if that field is missing, so a few credits on a large plan still show as used. `nextResetTime` is epoch milliseconds and is stored as seconds; a null reset is left as reported, and a passed reset is shown as 0%.
+- **Alibaba Token Plan** reads the CLI's JSON: `per5HourPercentage`, `per1WeekPercentage`, and `per1MonthPercentage` (plus matching `...ResetTime`). The values are ratios (`0.12` = 12%), so they are scaled to percent. The 5-hour field fills the first slot; the weekly field fills the second, falling back to the monthly field when weekly is absent. `...ResetTime` is epoch milliseconds and is stored as seconds; a passed reset is shown as 0%. No per-window field means the segment is omitted.
 
 ## Install
 
@@ -51,7 +53,10 @@ codex = true
 grok = true
 opencode_go = false
 zai = true
+alibaba = true
 ```
+
+`alibaba = true` only produces a segment after `alibaba-login` (or `alibaba-import-bl`); otherwise it is a no-op.
 
 ## Tests
 
@@ -59,7 +64,7 @@ zai = true
 bash tests/test.sh
 ```
 
-Fixture-only: widget formatting, staleness, tail reading across block boundaries, bounded memory on a ~190 MiB session file, provider toggles, quota parsing, and install/uninstall round-trips on temporary configs. Quota calls are stubbed; the suite makes no external network requests.
+Fixture-only: widget formatting, staleness, tail reading across block boundaries, bounded memory on a ~190 MiB session file, provider toggles, quota parsing, the Alibaba login, import, and token-refresh chain against a loopback fake (which re-verifies the ACS3 signature and the PKCE verifier), and install/uninstall round-trips on temporary configs. Quota calls are stubbed; the suite makes no external network requests. The Alibaba refresh chain and `alibaba-import-bl` were also checked once against the live service (2026-12-23); the browser `alibaba-login` was not.
 
 ## Origin and license
 

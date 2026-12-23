@@ -35,6 +35,8 @@ run() { # auth, config, and quota cache point at the fixture dir so a real login
     AGENT_USAGE_CONFIG="${AUC:-$DIR/no-config.toml}" GROK_AUTH_FILE="${GAF:-$DIR/no-grok-auth.json}" \
     OPENCODE_AUTH_FILE="${OAF:-$DIR/no-oc-auth.json}" QUOTA_CACHE_FILE="${QCF:-$DIR/quota-cache.json}" \
     GROK_FETCH_CMD="${GFC-}" OPENCODE_GO_FETCH_CMD="${OFC-}" ZAI_FETCH_CMD="${ZFC-}" \
+    ALIBABA_TOKEN_PLAN_FETCH_CMD="${AFC-}" ALIBABA_SESSION_FILE="${ASF:-$DIR/no-ali-session.json}" \
+    ALIBABA_OAUTH_URL="${AOU-}" ALIBABA_AUTHORIZE_URL="${AAU-}" ALIBABA_CONSOLE_URL="${ACU-}" ALIBABA_MODELSTUDIO_URL="${AMU-}" \
     GROK_BILLING_URL="${GBU-}" OPENCODE_GO_USAGE_URL="${OGU-}" ZAI_QUOTA_URL="${ZQU-}" \
     "$SCRIPT" "$@"
 }
@@ -99,6 +101,7 @@ env = dict(os.environ, CODEX_SESSIONS_DIR=sys.argv[2], CLAUDE_STATUS_DIR="/nonex
               GROK_AUTH_FILE="/nonexistent", OPENCODE_AUTH_FILE="/nonexistent",
               AGENT_USAGE_CONFIG="/nonexistent", QUOTA_CACHE_FILE="/nonexistent",
               GROK_FETCH_CMD="", OPENCODE_GO_FETCH_CMD="", ZAI_FETCH_CMD="",
+              ALIBABA_TOKEN_PLAN_FETCH_CMD="", ALIBABA_SESSION_FILE="/nonexistent",
               GROK_BILLING_URL="", OPENCODE_GO_USAGE_URL="", ZAI_QUOTA_URL="")
 t = time.time()
 out = subprocess.run([sys.argv[1]], env=env, capture_output=True, text=True).stdout
@@ -173,7 +176,8 @@ python3 -c 'import json,sys; c=json.load(open(sys.argv[1]))["command"]; assert "
 timeout 2 env HOME="$DIR/home2" "$CFG2/agent-usage/statusline-wrapper.sh" </dev/null
 [ $? -ne 124 ] || fail "wrapper timed out (fork bomb)"; ok
 
-# 10) uninstall restores both files' content and removes the install dir
+# 10) uninstall restores both files' content and removes the install dir, including the Alibaba login
+printf '{}' > "$CFG/agent-usage/alibaba-session.json"; : > "$CFG/agent-usage/alibaba-session.json.lock"
 inst uninstall.sh
 cmp -s "$CFG/config.toml" "$DIR/config.orig" || { diff "$DIR/config.orig" "$CFG/config.toml"; fail "config.toml not restored"; }; ok
 python3 -c 'import json, sys; a, b = (json.load(open(p)) for p in sys.argv[1:]); assert a == b, (a, b)' "$DIR/settings.json" "$DIR/settings.orig" || fail "settings not restored"; ok
@@ -422,5 +426,226 @@ printf 'zai = false\n' > "$DIR/zai-off.toml"
 out=$(AUC="$DIR/zai-off.toml" CSF=$DIR/none CSD=$DIR/none QCF="$DIR/zai-off-cache.json" ZFC="touch $DIR/zai-fetched-off; echo '{\"success\":true,\"data\":{\"limits\":[{\"type\":\"CREDIT_LIMIT\",\"unit\":3,\"number\":5,\"percentage\":12}]}}'" run)
 [ "$out" = "" ] || fail "disabled zai: got '$out'"; ok
 [ ! -e "$DIR/zai-fetched-off" ] || fail "disabled zai was fetched"; ok
+
+# 30) alibaba token plan: the Bailian CLI reports ratios, so 0.12/0.40 are 12%/40%
+printf '%s\n' '{"per5HourPercentage":0.12,"per5HourResetTime":9999999999000,"per1WeekPercentage":0.4,"per1WeekResetTime":9999999999000,"per1MonthPercentage":0.6,"per1MonthResetTime":9999999999000,"hasQuotaData":true}' > "$DIR/ali.json"
+out=$(CSF=$DIR/none CSD=$DIR/none AFC="cat $DIR/ali.json" QCF="$DIR/ali-cache.json" run)
+[ "$out" = "ali 12%/40%" ] || fail "alibaba: got '$out'"; ok
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["alibaba"]; assert d["short"]==12 and d["long"]==40 and d["short_resets_at"]==9999999999 and d["long_resets_at"]==9999999999' "$DIR/ali-cache.json" || fail "alibaba cache shape"; ok
+
+# 31) weekly missing falls back to the monthly window in the long slot
+printf '%s\n' '{"per5HourPercentage":0.12,"per1MonthPercentage":0.6,"per1MonthResetTime":9999999999000}' > "$DIR/ali-month.json"
+out=$(CSF=$DIR/none CSD=$DIR/none AFC="cat $DIR/ali-month.json" QCF="$DIR/ali-month-cache.json" run)
+[ "$out" = "ali 12%/60%" ] || fail "alibaba monthly fallback: got '$out'"; ok
+printf '%s\n' '{"per1MonthPercentage":0.6}' > "$DIR/ali-only-month.json"
+out=$(CSF=$DIR/none CSD=$DIR/none AFC="cat $DIR/ali-only-month.json" QCF="$DIR/ali-only-month-cache.json" run)
+[ "$out" = "ali -/60%" ] || fail "alibaba month-only: got '$out'"; ok
+
+# 32) an epoch-ms reset already in the past counts as 0%
+printf '%s\n' '{"per5HourPercentage":0.8,"per5HourResetTime":1600000000000,"per1WeekPercentage":0.4,"per1WeekResetTime":9999999999000}' > "$DIR/ali-reset.json"
+out=$(CSF=$DIR/none CSD=$DIR/none AFC="cat $DIR/ali-reset.json" QCF="$DIR/ali-reset-cache.json" run)
+[ "$out" = "ali 0%/40%" ] || fail "alibaba expired reset: got '$out'"; ok
+
+# 33) no login session and no payload omits the segment
+out=$(CSF=$DIR/none CSD=$DIR/none QCF="$DIR/ali-none-cache.json" run)
+[ "$out" = "" ] || fail "alibaba without session: got '$out'"; ok
+
+# 34) a disabled alibaba provider is not fetched
+printf 'alibaba = false\n' > "$DIR/ali-off.toml"
+out=$(AUC="$DIR/ali-off.toml" CSF=$DIR/none CSD=$DIR/none QCF="$DIR/ali-off-cache.json" AFC="touch $DIR/ali-fetched-off; cat $DIR/ali.json" run)
+[ "$out" = "" ] || fail "disabled alibaba: got '$out'"; ok
+[ ! -e "$DIR/ali-fetched-off" ] || fail "disabled alibaba was fetched"; ok
+
+# Fake Alibaba endpoints on one loopback port: console gateway, OAuth (/v1/token, /v1/exchange),
+# and ModelStudio GenerateCLIAccessToken. The server recomputes the ACS3 signature with the STS
+# secret, so a signing bug fails the test. It records requests and exits when $DIR/ali-stop exists.
+ali_server() {
+python3 - "$DIR" <<'PY' &
+import base64, hashlib, hmac, json, os, sys, time, urllib.parse
+from http.server import BaseHTTPRequestHandler, HTTPServer
+root = sys.argv[1]
+PAYLOAD = {"per5HourPercentage": 0.12, "per5HourResetTime": 9999999999000,
+           "per1WeekPercentage": 0.4, "per1WeekResetTime": 9999999999000}
+def log(entry):
+    with open(root + "/ali-requests.jsonl", "a") as f:
+        f.write(json.dumps(entry) + "\n")
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+    def reply(self, obj, status=200):
+        body = json.dumps(obj).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_POST(self):
+        raw = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
+        path = urllib.parse.urlsplit(self.path).path
+        auth = self.headers.get("Authorization", "")
+        if path == "/cli/api.json":
+            query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query))
+            form = dict(urllib.parse.parse_qsl(raw))
+            log({"kind": "console", "auth": auth, "query": query, "params": json.loads(form["params"]), "region": form.get("region")})
+            if auth in ("Bearer good-console", "Bearer new-console"):
+                return self.reply({"code": "200", "data": {"success": True, "DataV2": {"data": {"success": True, "data": PAYLOAD}}}})
+            return self.reply({"code": "200", "data": {"success": False, "errorCode": "BailianGateway.Login.NotLogined"}})
+        if path == "/v1/token":
+            form = dict(urllib.parse.parse_qsl(raw))
+            log({"kind": "token", "form": form})
+            if form.get("grant_type") == "refresh_token" and form.get("refresh_token") == "rt-1":
+                return self.reply({"access_token": "at-2", "refresh_token": "rt-2", "expires_in": 3600})
+            if form.get("grant_type") == "authorization_code" and form.get("code") == "code-xyz":
+                return self.reply({"access_token": "at-login", "refresh_token": "rt-login", "expires_in": 3600, "scope": "openid /internal/bailian/cli"})
+            return self.reply({"error": "invalid_grant"}, 400)
+        if path == "/v1/exchange":
+            log({"kind": "exchange", "auth": auth})
+            if auth in ("Bearer at-2", "Bearer at-login"):
+                return self.reply({"AccessKeyId": "STS.AK", "AccessKeySecret": "sts-secret", "SecurityToken": "sts-token", "Expiration": "2099-01-01T00:00:00Z"})
+            return self.reply({"error": "invalid_token"}, 401)
+        if path == "/modelstudio/cli/generateAccessToken":
+            h = {k.lower(): v for k, v in self.headers.items()}
+            signed = h.get("authorization", "").split("SignedHeaders=")[-1].split(",")[0].split(";")
+            canonical = "\n".join(["POST", path, "", "".join(f"{k}:{h.get(k, '')}\n" for k in signed), ";".join(signed), hashlib.sha256(raw.encode()).hexdigest()])
+            to_sign = "ACS3-HMAC-SHA256\n" + hashlib.sha256(canonical.encode()).hexdigest()
+            want = hmac.new(b"sts-secret", to_sign.encode(), hashlib.sha256).hexdigest()
+            sig_ok = h.get("authorization", "").endswith("Signature=" + want) and "Credential=STS.AK," in h.get("authorization", "")
+            log({"kind": "mint", "sig_ok": sig_ok, "action": h.get("x-acs-action"), "version": h.get("x-acs-version"),
+                 "security_token": h.get("x-acs-security-token"), "signed": signed})
+            if sig_ok:
+                return self.reply({"requestId": "r1", "data": {"cliAccessToken": "new-console"}})
+            return self.reply({"Code": "SignatureDoesNotMatch"}, 400)
+        self.reply({}, 404)
+    def log_message(self, *args):
+        return
+server = HTTPServer(("127.0.0.1", 0), Handler)
+server.timeout = 0.2
+open(root + "/ali-port", "w").write(str(server.server_address[1]))
+deadline = time.time() + 30
+while time.time() < deadline and not os.path.exists(root + "/ali-stop"):
+    server.handle_request()
+PY
+for _ in $(seq 40); do [ -f "$DIR/ali-port" ] && break; sleep 0.05; done
+ALI="http://127.0.0.1:$(cat "$DIR/ali-port")"
+}
+ali_session() {  # $1 file, $2 console token, $3 access expiry epoch
+  python3 -c 'import json,sys; json.dump({"site":"international","access_token":"at-1","access_expires_at":int(sys.argv[3]),"refresh_token":"rt-1","console_token":sys.argv[2]}, open(sys.argv[1],"w"))' "$1" "$2" "$3"
+  chmod 600 "$1"
+}
+ali_run() { CSF=$DIR/none CSD=$DIR/none AFC="" AOU="$ALI" AAU="$ALI/auth" ACU="$ALI" AMU="$ALI" run "$@"; }
+ali_req() { python3 -c 'import json,sys; print(json.dumps([json.loads(l) for l in open(sys.argv[1])]))' "$DIR/ali-requests.jsonl"; }
+ali_server
+
+# 35) native fetch: the stored console token goes to the gateway as a bearer; the payload parses as before
+ali_session "$DIR/ali-s1.json" good-console 0
+out=$(ASF="$DIR/ali-s1.json" QCF="$DIR/ali-n1-cache.json" ali_run)
+[ "$out" = "ali 12%/40%" ] || fail "alibaba native: got '$out'"; ok
+python3 - "$(ali_req)" <<'PY' || fail "alibaba native request shape"
+import json, sys
+reqs = json.loads(sys.argv[1]); c = reqs[-1]
+assert c["kind"] == "console" and c["auth"] == "Bearer good-console", c
+assert c["query"] == {"action": "IntlBroadScopeAspnGateway", "product": "sfm_bailian", "api": "zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/usage"}, c
+assert c["params"]["Api"] == c["query"]["api"] and c["params"]["Data"]["cornerstoneParam"]["productCode"] == "p_efm", c
+assert c["region"] == "ap-southeast-1", c
+assert not any(r["kind"] != "console" for r in reqs), "no refresh when the console token works"
+PY
+ok
+grep -q -E 'good-console|rt-1|at-1' "$DIR/ali-n1-cache.json" && fail "alibaba cache stored a token"; ok
+: > "$DIR/ali-requests.jsonl"
+
+# 36) a rejected console token refreshes OAuth, exchanges STS, mints a signed console token, retries, and saves
+ali_session "$DIR/ali-s2.json" old-console 0
+out=$(ASF="$DIR/ali-s2.json" QCF="$DIR/ali-n2-cache.json" ali_run)
+[ "$out" = "ali 12%/40%" ] || fail "alibaba refresh: got '$out'"; ok
+python3 - "$(ali_req)" "$DIR/ali-s2.json" <<'PY' || fail "alibaba refresh chain"
+import json, os, stat, sys
+kinds = [r["kind"] for r in json.loads(sys.argv[1])]
+assert kinds == ["console", "token", "exchange", "mint", "console"], kinds
+reqs = json.loads(sys.argv[1])
+assert reqs[1]["form"] == {"grant_type": "refresh_token", "client_id": "4102369295402391842", "refresh_token": "rt-1"}, reqs[1]
+assert reqs[2]["auth"] == "Bearer at-2", reqs[2]
+m = reqs[3]
+assert m["sig_ok"] and m["action"] == "GenerateCLIAccessToken" and m["version"] == "2026-02-10" and m["security_token"] == "sts-token", m
+assert {"host", "content-type", "x-acs-date", "x-acs-security-token"} <= set(m["signed"]), m
+assert reqs[4]["auth"] == "Bearer new-console", reqs[4]
+s = json.load(open(sys.argv[2]))
+assert (s["console_token"], s["access_token"], s["refresh_token"]) == ("new-console", "at-2", "rt-2"), s
+assert stat.S_IMODE(os.stat(sys.argv[2]).st_mode) == 0o600
+PY
+ok
+: > "$DIR/ali-requests.jsonl"
+
+# 37) an unexpired access token skips the OAuth refresh and goes straight to STS + mint
+ali_session "$DIR/ali-s3.json" old-console 9999999999
+python3 -c 'import json,sys; p=sys.argv[1]; s=json.load(open(p)); s["access_token"]="at-2"; json.dump(s, open(p,"w"))' "$DIR/ali-s3.json"
+out=$(ASF="$DIR/ali-s3.json" QCF="$DIR/ali-n3-cache.json" ali_run)
+[ "$out" = "ali 12%/40%" ] || fail "alibaba valid access: got '$out'"; ok
+[ "$(python3 -c 'import json,sys; print(",".join(json.loads(l)["kind"] for l in open(sys.argv[1])))' "$DIR/ali-requests.jsonl")" = "console,exchange,mint,console" ] || fail "alibaba valid access skipped refresh"; ok
+: > "$DIR/ali-requests.jsonl"
+
+# 38) a dead refresh token omits the segment (no cache) and leaves the session as it was
+python3 -c 'import json,sys; json.dump({"site":"international","access_token":"at-x","access_expires_at":0,"refresh_token":"rt-dead","console_token":"old-console"}, open(sys.argv[1],"w"))' "$DIR/ali-s4.json"
+before=$(cat "$DIR/ali-s4.json")
+out=$(ASF="$DIR/ali-s4.json" QCF="$DIR/ali-n4-cache.json" ali_run)
+[ "$out" = "" ] || fail "alibaba dead refresh: got '$out'"; ok
+[ "$(cat "$DIR/ali-s4.json")" = "$before" ] || fail "alibaba dead refresh rewrote the session"; ok
+: > "$DIR/ali-requests.jsonl"
+
+# 39) alibaba-import-bl copies an existing Bailian CLI login into the session file (0600), printing no token
+mkdir -p "$DIR/home4/.bailian/oauth"
+printf '%s' '{"aliyun_oauth":{"client_id":"4102369295402391842","console_site":"international","session_ref":"abc-123"}}' > "$DIR/home4/.bailian/config.json"
+printf '%s' '{"reference":"abc-123","session":{"accessToken":"bl-at","refreshToken":"bl-rt","accessTokenExpiresAt":1700000000000,"consoleTokens":{"k":{"token":"bl-console"}}}}' > "$DIR/home4/.bailian/oauth/abc-123.json"
+msg=$(HOME="$DIR/home4" ASF="$DIR/ali-imported.json" run alibaba-import-bl 2>&1) || fail "alibaba-import-bl failed: $msg"
+echo "$msg" | grep -q -E 'bl-at|bl-rt|bl-console' && fail "alibaba-import-bl printed a token"; ok
+python3 - "$DIR/ali-imported.json" <<'PY' || fail "alibaba-import-bl session"
+import json, os, stat, sys
+s = json.load(open(sys.argv[1]))
+assert (s["access_token"], s["refresh_token"], s["console_token"], s["access_expires_at"]) == ("bl-at", "bl-rt", "bl-console", 1700000000), s
+assert stat.S_IMODE(os.stat(sys.argv[1]).st_mode) == 0o600
+PY
+ok
+printf '%s' '{"aliyun_oauth":{"client_id":"4001958595402383681","console_site":"domestic","session_ref":"abc-123"}}' > "$DIR/home4/.bailian/config.json"
+HOME="$DIR/home4" ASF="$DIR/ali-imported-cn.json" run alibaba-import-bl >/dev/null 2>&1 && fail "alibaba-import-bl accepted a domestic login"; ok
+[ ! -e "$DIR/ali-imported-cn.json" ] || fail "alibaba-import-bl wrote a domestic session"; ok
+
+# 40) alibaba-login: PKCE over a loopback callback, then mints the console token; a wrong state is refused
+python3 - "$SCRIPT" "$DIR" "$ALI" <<'PY' || fail "alibaba-login"
+import base64, hashlib, json, os, re, stat, subprocess, sys, time, urllib.parse, urllib.request
+script, root, ali = sys.argv[1:4]
+def login(session, mutate_state=False):
+    env = dict(os.environ, ALIBABA_SESSION_FILE=session, ALIBABA_OAUTH_URL=ali, ALIBABA_AUTHORIZE_URL=ali + "/auth",
+               ALIBABA_CONSOLE_URL=ali, ALIBABA_MODELSTUDIO_URL=ali)
+    proc = subprocess.Popen([script, "alibaba-login", "--no-open"], env=env, stderr=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    url = None
+    deadline = time.time() + 10
+    while url is None and time.time() < deadline:
+        line = proc.stderr.readline()
+        found = re.search(r"(http://127\.0\.0\.1:\d+/auth\?\S+)", line)
+        url = found.group(1) if found else None
+    assert url, "no login URL printed"
+    q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+    assert q["client_id"] == "4102369295402391842" and q["response_type"] == "code" and q["scope"] == "openid /internal/bailian/cli", q
+    assert q["code_challenge_method"] == "S256" and re.fullmatch(r"http://127\.0\.0\.1:\d+/oauth/callback", q["redirect_uri"]), q
+    state = q["state"] + ("x" if mutate_state else "")
+    try:
+        urllib.request.urlopen(q["redirect_uri"] + "?" + urllib.parse.urlencode({"code": "code-xyz", "state": state}), timeout=5).read()
+    except Exception:
+        pass
+    out, err = proc.communicate(timeout=15)
+    return proc.returncode, q, out + err
+rc, q, out = login(root + "/ali-login.json")
+assert rc == 0, out
+reqs = [json.loads(l) for l in open(root + "/ali-requests.jsonl")]
+tok = [r for r in reqs if r["kind"] == "token"][-1]["form"]
+assert tok["grant_type"] == "authorization_code" and tok["code"] == "code-xyz" and tok["redirect_uri"] == q["redirect_uri"], tok
+want = base64.urlsafe_b64encode(hashlib.sha256(tok["code_verifier"].encode()).digest()).rstrip(b"=").decode()
+assert want == q["code_challenge"], "verifier does not match challenge"
+s = json.load(open(root + "/ali-login.json"))
+assert (s["access_token"], s["refresh_token"], s["console_token"]) == ("at-login", "rt-login", "new-console"), s
+assert stat.S_IMODE(os.stat(root + "/ali-login.json").st_mode) == 0o600
+assert "rt-login" not in out and "new-console" not in out, "login printed a token"
+rc, _, out = login(root + "/ali-login-bad.json", mutate_state=True)
+assert rc != 0 and not os.path.exists(root + "/ali-login-bad.json"), (rc, out)
+PY
+ok
+touch "$DIR/ali-stop"
 
 echo "PASS ($pass/$pass)"

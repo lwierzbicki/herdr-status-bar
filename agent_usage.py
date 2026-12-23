@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""herdr tab-bar widget: Claude Code / Codex / Grok / OpenCode Go / z.ai plan-limit usage.
+"""herdr tab-bar widget: Claude Code / Codex / Grok / OpenCode Go / z.ai / Alibaba Token Plan usage.
 
-Output: "claude 12%/30% │ codex 29%/24% │ grok -/50% │ go 40%/75% │ zai 12%/40%"
+Output: "claude 12%/30% │ codex 29%/24% │ grok -/50% │ go 40%/75% │ zai 12%/40% │ ali 5%/22%"
         (5-hour/weekly used %; grok credits are the weekly window only)
-- claude: per-session statusline captures (~/.claude/.agent-usage/<session>.json) written by
-          statusline-wrapper.sh, merged per window across concurrent sessions
-- codex:  last rate_limits event in the newest ~/.codex/sessions/**/*.jsonl; only the
-          file tail is read, so multi-hundred-MB session logs stay cheap
-- grok:   CLI billing call. Token from ~/.grok/auth.json, else OpenCode's xai OAuth entry
-- go:     OpenCode Go usage call with the opencode-go key; 5-hour/weekly
-- zai:    z.ai Coding Plan quota call with the zai-coding-plan key; 5-hour/weekly
+- claude:  per-session statusline captures (~/.claude/.agent-usage/<session>.json) written by
+           statusline-wrapper.sh, merged per window across concurrent sessions
+- codex:   last rate_limits event in the newest ~/.codex/sessions/**/*.jsonl; only the
+           file tail is read, so multi-hundred-MB session logs stay cheap
+- grok:    CLI billing call. Token from ~/.grok/auth.json, else OpenCode's xai OAuth entry
+- go:      OpenCode Go usage call with the opencode-go key; 5-hour/weekly
+- zai:     z.ai Coding Plan quota call with the zai-coding-plan key; 5-hour/weekly
+- alibaba: Alibaba Token Plan usage from the Bailian console gateway (international site).
+           It needs a console login, which the model key cannot supply; `agent_usage.py
+           alibaba-login` does the OAuth login natively (or `alibaba-import-bl` copies an
+           existing Bailian CLI login). The console token is re-minted on expiry.
 Quota calls are cached 5 minutes (percents only, 0600) and refresh in parallel.
 Missing or unparsable segments are omitted silently; '*' marks stale data
 (claude 6h, codex 24h, quota cache 6h).
@@ -17,17 +21,27 @@ Providers are toggled in ~/.config/herdr/agent-usage.toml (missing key = on).
 Test overrides: CLAUDE_STATUS_DIR, CODEX_SESSIONS_DIR, NOW_EPOCH, AGENT_USAGE_CONFIG,
                 GROK_AUTH_FILE, OPENCODE_AUTH_FILE, QUOTA_CACHE_FILE,
                 GROK_FETCH_CMD, OPENCODE_GO_FETCH_CMD, ZAI_FETCH_CMD,
-                GROK_BILLING_URL, OPENCODE_GO_USAGE_URL, ZAI_QUOTA_URL
+                ALIBABA_TOKEN_PLAN_FETCH_CMD, ALIBABA_SESSION_FILE,
+                GROK_BILLING_URL, OPENCODE_GO_USAGE_URL, ZAI_QUOTA_URL,
+                ALIBABA_OAUTH_URL, ALIBABA_AUTHORIZE_URL, ALIBABA_CONSOLE_URL, ALIBABA_MODELSTUDIO_URL
 """
 from __future__ import annotations
 
+import base64
+import fcntl
+import hashlib
+import hmac
 import http.client
 import json
 import os
+import re
+import secrets
 import subprocess
+import sys
 import threading
 import time
 import urllib.parse
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -39,11 +53,12 @@ CODEX_SCAN_LIMIT = 5  # give up after this many newest session files without rat
 CODEX_TAIL_BLOCK = 256 * 1024
 CODEX_TAIL_MAX = 8 * 1024 * 1024  # never read more than this from the end of one file
 CODEX_LIMIT_IDS = (None, "codex")  # skip other limit families (e.g. "premium")
-PROVIDERS = ("claude", "codex", "grok", "opencode_go", "zai")
+PROVIDERS = ("claude", "codex", "grok", "opencode_go", "zai", "alibaba")
 QUOTA_FRESH_SECS = 5 * 60
 QUOTA_STALE_SECS = 6 * 3600
 QUOTA_TIMEOUT_SECS = 2
 QUOTA_MAX_BYTES = 64 * 1024
+ALIBABA_TIMEOUT_SECS = 4
 _CACHE_LOCK = threading.Lock()
 GROK_BILLING_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits"
 OPENCODE_GO_USAGE_URL = "https://opencode.ai/zen/go/v1/usage"
@@ -326,19 +341,25 @@ def fresh_quota(name: str) -> dict | None:
 
 
 def http_get(url: str, headers: dict) -> dict | None:
+    return http_request("GET", url, headers)
+
+
+def http_request(method: str, url: str, headers: dict, body: str | None = None,
+                 timeout: float = QUOTA_TIMEOUT_SECS) -> dict | None:
+    """A JSON object from a 200 response, else None. Plain HTTP is allowed only on loopback (tests)."""
     parsed = urllib.parse.urlsplit(url)
     host = parsed.hostname
     if parsed.scheme == "https" and host:
-        connection = http.client.HTTPSConnection(host, parsed.port or 443, timeout=QUOTA_TIMEOUT_SECS)
+        connection = http.client.HTTPSConnection(host, parsed.port or 443, timeout=timeout)
     elif parsed.scheme == "http" and host in ("127.0.0.1", "localhost"):
-        connection = http.client.HTTPConnection(host, parsed.port or 80, timeout=QUOTA_TIMEOUT_SECS)
+        connection = http.client.HTTPConnection(host, parsed.port or 80, timeout=timeout)
     else:
         return None
     path = parsed.path or "/"
     if parsed.query:
         path += "?" + parsed.query
     try:
-        connection.request("GET", path, headers=headers)
+        connection.request(method, path, body=body.encode() if body is not None else None, headers=headers)
         response = connection.getresponse()
         if response.status != 200:
             response.read(QUOTA_MAX_BYTES)
@@ -577,6 +598,372 @@ def zai_segment() -> str | None:
     return segment("zai", shown_short, shown_long, False)
 
 
+# ---------- alibaba token plan ----------
+
+# Token Plan usage sits behind the Bailian console gateway. The chain mirrors the Bailian CLI
+# (`bl`), international site only:
+#   console token --Bearer--> gateway usage API
+#   on NotLogined: OAuth refresh_token -> /v1/exchange (STS keys) -> ACS3-signed
+#   GenerateCLIAccessToken -> new console token, then one retry.
+# The OAuth client is the Bailian CLI's public PKCE client; there is no client secret.
+ALIBABA_CLIENT_ID = "4102369295402391842"
+ALIBABA_SCOPE = "openid /internal/bailian/cli"
+ALIBABA_REGION = "ap-southeast-1"
+ALIBABA_CONSOLE_ACTION = "IntlBroadScopeAspnGateway"
+ALIBABA_USAGE_API = "zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/usage"
+ALIBABA_MINT_PATH = "/modelstudio/cli/generateAccessToken"
+ALIBABA_CALLBACK_PATH = "/oauth/callback"
+ALIBABA_MANUAL_REDIRECT = "http://127.0.0.1:12345" + ALIBABA_CALLBACK_PATH
+ALIBABA_LOGIN_TIMEOUT_SECS = 300
+ALIBABA_ENDPOINTS = {
+    "AUTHORIZE_URL": "https://signin.alibabacloud.com/oauth2/v1/auth",
+    "OAUTH_URL": "https://oauth.alibabacloud.com",
+    "CONSOLE_URL": "https://bailian-singapore-cs.alibabacloud.com",
+    "MODELSTUDIO_URL": "https://modelstudio.ap-southeast-1.aliyuncs.com",
+}
+
+
+ALIBABA_BUDGET_SECS = 4.5  # herdr kills a tick at 5 s; a cut-off refresh resumes next tick
+_alibaba_deadline: float | None = None  # None outside a widget fetch (login has no budget)
+
+
+def alibaba_timeout() -> float:
+    if _alibaba_deadline is None:
+        return ALIBABA_TIMEOUT_SECS
+    return max(0.1, min(ALIBABA_TIMEOUT_SECS, _alibaba_deadline - time.monotonic()))
+
+
+def alibaba_endpoint(name: str) -> str:
+    return (os.environ.get(f"ALIBABA_{name}") or ALIBABA_ENDPOINTS[name]).rstrip("/")
+
+
+def alibaba_session_path() -> Path:
+    return Path(os.environ.get("ALIBABA_SESSION_FILE") or Path.home() / ".config/herdr/agent-usage/alibaba-session.json")
+
+
+def alibaba_load_session() -> dict | None:
+    try:
+        data = json.loads(alibaba_session_path().read_text())
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and isinstance(data.get("refresh_token"), str) else None
+
+
+def alibaba_save_session(session: dict) -> None:
+    path = alibaba_session_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        json.dump(session, handle)
+    os.chmod(tmp, 0o600)
+    tmp.replace(path)
+
+
+def find_key(node, key: str):
+    if isinstance(node, dict):
+        if key in node:
+            return node[key]
+        node = list(node.values())
+    if isinstance(node, list):
+        for item in node:
+            found = find_key(item, key)
+            if found is not None:
+                return found
+    return None
+
+
+def alibaba_console_call(token: str) -> dict | None:
+    params = json.dumps({"Api": ALIBABA_USAGE_API, "V": "1.0", "Data": {"cornerstoneParam": {
+        "protocol": "V2", "console": "ONE_CONSOLE", "productCode": "p_efm",
+        "switchUserType": 3, "consoleSite": "BAILIAN_ALIYUN"}}})
+    query = urllib.parse.urlencode({"action": ALIBABA_CONSOLE_ACTION, "product": "sfm_bailian", "api": ALIBABA_USAGE_API})
+    return http_request("POST", f"{alibaba_endpoint('CONSOLE_URL')}/cli/api.json?{query}",
+                        {"Authorization": f"Bearer {token}", "Accept": "*/*",
+                         "Content-Type": "application/x-www-form-urlencoded"},
+                        urllib.parse.urlencode({"params": params, "region": ALIBABA_REGION}),
+                        alibaba_timeout())
+
+
+def alibaba_usage_payload(response) -> tuple[dict | None, bool]:
+    """(payload, needs_login). The gateway answers HTTP 200 with success=false on an expired login."""
+    outer = response.get("data") if isinstance(response, dict) else None
+    if not isinstance(outer, dict):
+        return None, False
+    inner = outer.get("DataV2", {}).get("data") if isinstance(outer.get("DataV2"), dict) else None
+    for layer in (outer, inner):
+        if isinstance(layer, dict) and layer.get("success") is False:
+            code = str(layer.get("errorCode") or layer.get("code") or "")
+            return None, code.endswith("NotLogined")
+    payload = inner.get("data") if isinstance(inner, dict) else None  # data.DataV2.data.data
+    return (payload, False) if isinstance(payload, dict) else (None, False)
+
+
+def alibaba_oauth(path: str, form: dict | None = None, bearer: str | None = None) -> dict | None:
+    headers = {"Accept": "application/json"}
+    body = None
+    if form is not None:
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+        body = urllib.parse.urlencode(form)
+    if bearer:
+        headers["Authorization"] = f"Bearer {bearer}"
+        headers["Content-Type"] = "application/json"
+    return http_request("POST", alibaba_endpoint("OAUTH_URL") + path, headers, body, alibaba_timeout())
+
+
+def alibaba_tokens(data, session: dict) -> dict | None:
+    """Merge an OAuth token response into the session; a response without a new refresh token keeps the old one."""
+    if not isinstance(data, dict):
+        return None
+    access, expires_in = data.get("access_token"), number(data.get("expires_in"))
+    refresh = data.get("refresh_token") if isinstance(data.get("refresh_token"), str) else session.get("refresh_token")
+    if not isinstance(access, str) or not access or not expires_in or expires_in <= 0 or not refresh:
+        return None
+    return {**session, "access_token": access, "refresh_token": refresh, "access_expires_at": now() + expires_in}
+
+
+def acs3_headers(url: str, action: str, version: str, key_id: str, secret: str, token: str, body: str = "") -> dict:
+    """Alibaba Cloud ACS3-HMAC-SHA256 request signature (POST, no query string)."""
+    parsed = urllib.parse.urlsplit(url)
+    hashed = hashlib.sha256(body.encode()).hexdigest()
+    headers = {
+        "host": parsed.netloc,
+        "x-acs-action": action,
+        "x-acs-version": version,
+        "x-acs-date": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "x-acs-signature-nonce": uuid.uuid4().hex,
+        "x-acs-content-sha256": hashed,
+        "content-type": "application/json",
+        "x-acs-security-token": token,
+    }
+    signed = sorted(headers)
+    canonical = "\n".join(["POST", parsed.path, "", "".join(f"{k}:{headers[k]}\n" for k in signed), ";".join(signed), hashed])
+    to_sign = "ACS3-HMAC-SHA256\n" + hashlib.sha256(canonical.encode()).hexdigest()
+    signature = hmac.new(secret.encode(), to_sign.encode(), hashlib.sha256).hexdigest()
+    headers["authorization"] = f"ACS3-HMAC-SHA256 Credential={key_id},SignedHeaders={';'.join(signed)},Signature={signature}"
+    return headers
+
+
+def alibaba_mint_console(access: str) -> str | None:
+    """Access token -> STS keys -> a fresh console token."""
+    sts = alibaba_oauth("/v1/exchange", bearer=access)
+    if not isinstance(sts, dict):
+        return None
+    creds = [sts.get(k) or sts.get(k[0].lower() + k[1:]) for k in ("AccessKeyId", "AccessKeySecret", "SecurityToken")]
+    if not all(isinstance(v, str) and v for v in creds):
+        return None
+    url = alibaba_endpoint("MODELSTUDIO_URL") + ALIBABA_MINT_PATH
+    headers = acs3_headers(url, "GenerateCLIAccessToken", "2026-02-10", *creds)
+    token = find_key(http_request("POST", url, headers, None, alibaba_timeout()), "cliAccessToken")
+    return token.strip() if isinstance(token, str) and token.strip() else None
+
+
+def alibaba_refresh(rejected: str | None) -> dict | None:
+    """Re-mint the console token under a lock, so concurrent renders do not spend the refresh token twice."""
+    lock_path = alibaba_session_path().with_name(alibaba_session_path().name + ".lock")
+    try:
+        lock = open(lock_path, "a")
+    except OSError:
+        return None
+    with lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        session = alibaba_load_session()
+        if session is None:
+            return None
+        if session.get("console_token") and session.get("console_token") != rejected:
+            return session  # another process already refreshed
+        if not session.get("access_token") or (number(session.get("access_expires_at")) or 0) <= now() + 60:
+            refreshed = alibaba_tokens(alibaba_oauth("/v1/token", form={
+                "grant_type": "refresh_token", "client_id": ALIBABA_CLIENT_ID,
+                "refresh_token": session["refresh_token"]}), session)
+            if refreshed is None:
+                return None
+            session = refreshed
+            alibaba_save_session(session)  # a rotated refresh token must survive a failed mint
+        console = alibaba_mint_console(session["access_token"])
+        if console is None:
+            return None
+        session = {**session, "console_token": console}
+        alibaba_save_session(session)
+        return session
+
+
+def alibaba_fetch():
+    global _alibaba_deadline
+    if os.environ.get("ALIBABA_TOKEN_PLAN_FETCH_CMD"):
+        return fetch_cmd("ALIBABA_TOKEN_PLAN_FETCH_CMD")
+    session = alibaba_load_session()
+    if session is None:
+        return None
+    _alibaba_deadline = time.monotonic() + ALIBABA_BUDGET_SECS
+    try:
+        token = session.get("console_token") if isinstance(session.get("console_token"), str) else None
+        if token:
+            payload, needs_login = alibaba_usage_payload(alibaba_console_call(token))
+            if payload is not None or not needs_login:
+                return payload
+        session = alibaba_refresh(token)
+        if session is None or _alibaba_deadline - time.monotonic() < 0.3:
+            return None  # the saved token is used next tick
+        payload, _ = alibaba_usage_payload(alibaba_console_call(session["console_token"]))
+        return payload
+    finally:
+        _alibaba_deadline = None
+
+
+def b64url(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+def alibaba_callback_code(url: str, state: str) -> str | None:
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+    if query.get("state") != [state] or "error" in query:
+        return None
+    codes = query.get("code", [])
+    return codes[0] if len(codes) == 1 and codes[0].strip() else None
+
+
+def alibaba_login(args: list[str]) -> int:
+    """OAuth PKCE login. Default: loopback callback on a random port. --manual: paste the callback URL
+    (for a machine whose browser cannot reach this one). --no-open: print the URL, do not open a browser."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    manual, no_open = "--manual" in args, "--no-open" in args
+    verifier, state = b64url(secrets.token_bytes(32)), b64url(secrets.token_bytes(32))
+    challenge = b64url(hashlib.sha256(verifier.encode()).digest())
+    received: dict[str, str] = {}
+    server = None
+    if manual:
+        redirect = ALIBABA_MANUAL_REDIRECT
+    else:
+        class Callback(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if urllib.parse.urlsplit(self.path).path != ALIBABA_CALLBACK_PATH:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                received["url"] = "http://127.0.0.1" + self.path
+                body = b"Authorization received. You can close this page and return to the terminal.\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                return
+        server = HTTPServer(("127.0.0.1", 0), Callback)
+        server.timeout = 0.5
+        redirect = f"http://127.0.0.1:{server.server_address[1]}{ALIBABA_CALLBACK_PATH}"
+    url = alibaba_endpoint("AUTHORIZE_URL") + "?" + urllib.parse.urlencode({
+        "response_type": "code", "client_id": ALIBABA_CLIENT_ID, "scope": ALIBABA_SCOPE,
+        "redirect_uri": redirect, "state": state, "code_challenge": challenge, "code_challenge_method": "S256"})
+    print(f"Sign in to Alibaba Cloud (international) in a browser:\n{url}", file=sys.stderr, flush=True)
+    if manual:
+        print("The browser then fails to load a 127.0.0.1:12345 page; paste that page's full URL here:",
+              file=sys.stderr, flush=True)
+        received["url"] = sys.stdin.readline().strip()
+    else:
+        if not no_open:
+            try:
+                import webbrowser
+                webbrowser.open(url)
+            except Exception:
+                pass
+        deadline = time.time() + ALIBABA_LOGIN_TIMEOUT_SECS
+        while "url" not in received and time.time() < deadline:
+            server.handle_request()
+        server.server_close()
+    code = alibaba_callback_code(received.get("url", ""), state)
+    if code is None:
+        print("alibaba-login: no valid authorization (timed out, denied, or state mismatch)", file=sys.stderr)
+        return 1
+    session = alibaba_tokens(alibaba_oauth("/v1/token", form={
+        "grant_type": "authorization_code", "client_id": ALIBABA_CLIENT_ID, "code": code,
+        "redirect_uri": redirect, "code_verifier": verifier}), {"site": "international"})
+    if session is None:
+        print("alibaba-login: the OAuth token exchange failed", file=sys.stderr)
+        return 1
+    console = alibaba_mint_console(session["access_token"])
+    if console is None:
+        print("alibaba-login: signed in, but minting the console token failed", file=sys.stderr)
+        return 1
+    alibaba_save_session({**session, "console_token": console})
+    print(f"alibaba-login: saved {alibaba_session_path()}", file=sys.stderr)
+    return 0
+
+
+def alibaba_import_bl() -> int:
+    """Copy an existing Bailian CLI (`bl auth login`) session, so `bl` can be uninstalled without a new login."""
+    base = Path.home() / ".bailian"
+    try:
+        profile = json.loads((base / "config.json").read_text())["aliyun_oauth"]
+        ref = profile["session_ref"]
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", ref):
+            raise ValueError("bad session_ref")
+        stored = json.loads((base / "oauth" / f"{ref}.json").read_text())["session"]
+    except (OSError, ValueError, KeyError, TypeError):
+        print("alibaba-import-bl: no readable Bailian CLI login in ~/.bailian", file=sys.stderr)
+        return 1
+    if profile.get("console_site") != "international" or profile.get("client_id") != ALIBABA_CLIENT_ID:
+        print("alibaba-import-bl: only an international-site login is supported", file=sys.stderr)
+        return 1
+    tokens = stored.get("consoleTokens") if isinstance(stored.get("consoleTokens"), dict) else {}
+    console = next((v.get("token") for v in tokens.values() if isinstance(v, dict) and isinstance(v.get("token"), str)), None)
+    expires = number(stored.get("accessTokenExpiresAt")) or 0
+    if not isinstance(stored.get("refreshToken"), str):
+        print("alibaba-import-bl: the Bailian CLI session has no refresh token", file=sys.stderr)
+        return 1
+    alibaba_save_session({
+        "site": "international",
+        "access_token": stored.get("accessToken"),
+        "access_expires_at": expires / 1000 if expires > 10**12 else expires,
+        "refresh_token": stored["refreshToken"],
+        "console_token": console,
+    })
+    print(f"alibaba-import-bl: saved {alibaba_session_path()}", file=sys.stderr)
+    return 0
+
+
+def alibaba_percent(payload: dict, key: str) -> float | None:
+    """The CLI reports per-window share as a ratio (0.12 = 12%), so scale to percent."""
+    value = number(payload.get(f"{key}Percentage"))
+    return None if value is None else value * 100
+
+
+def alibaba_reset(payload: dict, key: str) -> float | None:
+    value = number(payload.get(f"{key}ResetTime"))
+    if value is None:
+        return None
+    return value / 1000 if value > 10**12 else value  # CLI reset times are epoch ms
+
+
+def alibaba_windows(payload):
+    if not isinstance(payload, dict):
+        return None
+    short = alibaba_percent(payload, "per5Hour")
+    long = alibaba_percent(payload, "per1Week")
+    long_key = "per1Week"
+    if long is None:
+        long, long_key = alibaba_percent(payload, "per1Month"), "per1Month"
+    if short is None and long is None:
+        return None
+    return short, long, alibaba_reset(payload, "per5Hour"), alibaba_reset(payload, long_key)
+
+
+def alibaba_segment() -> str | None:
+    cached = fresh_quota("alibaba")
+    if cached is not None:
+        return cached_segment("ali", cached)
+    parsed = alibaba_windows(alibaba_fetch())
+    if parsed is None:
+        return cached_segment("ali", read_quota("alibaba"))
+    short, long, short_resets, long_resets = parsed
+    write_quota("alibaba", short, long, short_resets, long_resets)
+    shown_short = used({"used_percentage": short, "resets_at": short_resets}, "used_percentage")
+    shown_long = used({"used_percentage": long, "resets_at": long_resets}, "used_percentage")
+    return segment("ali", shown_short, shown_long, False)
+
+
 def main() -> None:
     flags = enabled()
     parts = []
@@ -591,6 +978,8 @@ def main() -> None:
         quota.append(opencode_go_segment)
     if flags["zai"]:
         quota.append(zai_segment)
+    if flags["alibaba"]:
+        quota.append(alibaba_segment)
     if len(quota) > 1:
         with ThreadPoolExecutor(max_workers=len(quota)) as pool:
             parts.extend(pool.map(lambda fn: fn(), quota))
@@ -600,4 +989,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    command = sys.argv[1] if len(sys.argv) > 1 else None
+    if command == "alibaba-login":
+        sys.exit(alibaba_login(sys.argv[2:]))
+    if command == "alibaba-import-bl":
+        sys.exit(alibaba_import_bl())
     main()
