@@ -6,7 +6,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SCRIPT="$ROOT/agent_usage.py"
 DIR="$(mktemp -d)"
 trap 'rm -rf "$DIR"' EXIT
-fail() { echo "FAIL: $1"; exit 1; }
+failed=0
+fail() { echo "FAIL: $1"; [ -n "${KEEP_GOING-}" ] || exit 1; failed=1; }  # KEEP_GOING=1 lists every failure
 pass=0
 ok() { pass=$((pass + 1)); }
 mtime() { python3 -c 'import os, sys; print(int(os.stat(sys.argv[1]).st_mtime))' "$1"; }
@@ -62,16 +63,26 @@ capture no5h a '{"seven_day":{"used_percentage":95,"resets_at":9999999999}}'
 capture reset a '{"five_hour":{"used_percentage":80,"resets_at":1000},"seven_day":{"used_percentage":40,"resets_at":9999999999}}'
 [ "$(CSF=$DIR/reset CSD=$DIR/none run)" = "claude 0%/40%" ] || fail "claude expired 5h window should read 0%"; ok
 
-# 3d) concurrent sessions merge per window: an idle session (old 5h window gone, lower weekly)
-# and one from the previous 5h window must not hide the fresh session's numbers
+# 3d) concurrent sessions merge per window: the newest window wins, and inside one window the
+# capture whose numbers changed last wins. An idle session and one from the previous 5h window
+# must not hide the fresh session's numbers
 capture merge fresh '{"five_hour":{"used_percentage":18,"resets_at":9999999000},"seven_day":{"used_percentage":6,"resets_at":9999999100}}'
 capture merge idle '{"seven_day":{"used_percentage":3,"resets_at":9999999100}}'
 capture merge old '{"five_hour":{"used_percentage":70,"resets_at":9999981000},"seven_day":{"used_percentage":2,"resets_at":9999999100}}'
+touch -d '2 hours ago' "$DIR/merge/old.json"; touch -d '1 hour ago' "$DIR/merge/idle.json"
 [ "$(CSF=$DIR/merge CSD=$DIR/none run)" = "claude 18%/6%" ] || fail "merge: got '$(CSF=$DIR/merge CSD=$DIR/none run)'"; ok
-# resets_at jitter within one window still counts as the same window: highest usage wins
+# resets_at jitter within one window still counts as the same window: the later capture wins,
+# not the later resets_at
 capture jitter a '{"five_hour":{"used_percentage":40,"resets_at":9999999000}}'
 capture jitter b '{"five_hour":{"used_percentage":35,"resets_at":9999999030}}'
+touch -d '1 hour ago' "$DIR/jitter/b.json"
 [ "$(CSF=$DIR/jitter CSD=$DIR/none run)" = "claude 40%/-" ] || fail "jitter: got '$(CSF=$DIR/jitter CSD=$DIR/none run)'"; ok
+# usage can drop inside one window (limits reset early, account switched): an older capture's
+# higher number must not stick until the window ends
+capture drop before '{"five_hour":{"used_percentage":30,"resets_at":9999999000},"seven_day":{"used_percentage":72,"resets_at":9999999100}}'
+capture drop after '{"five_hour":{"used_percentage":30,"resets_at":9999999000},"seven_day":{"used_percentage":31,"resets_at":9999999100}}'
+touch -d '1 hour ago' "$DIR/drop/before.json"
+[ "$(CSF=$DIR/drop CSD=$DIR/none run)" = "claude 30%/31%" ] || fail "usage drop: got '$(CSF=$DIR/drop CSD=$DIR/none run)'"; ok
 mkdir -p "$DIR/s6"
 printf '%s\n' '{"type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":75.0,"window_minutes":300,"resets_at":1000},"secondary":{"used_percent":31.0,"window_minutes":10080,"resets_at":1001}}}}' > "$DIR/s6/r.jsonl"
 [ "$(CSF=$DIR/none CSD=$DIR/s6 run)" = "codex 0%/0%" ] || fail "codex expired windows should read 0%"; ok
@@ -161,6 +172,38 @@ echo '{"session_id":"s-1","rate_limits":{}}' | HOME="$DIR/home" "$CFG/agent-usag
 [ ! -e "$CAP/s-2.json" ] || fail "old capture not pruned"; ok
 [ "$(ls -A "$CAP")" = "s-1.json" ] || fail "wrapper left extra files: $(ls -A "$CAP")"; ok
 
+# 9a) Claude Code cancels a running statusline when a newer render starts. A render killed
+# mid-flight still publishes its capture and leaves no temp file behind.
+WRAP="$CFG/agent-usage/statusline-wrapper.sh"
+printf '#!/bin/sh\ncat >/dev/null; sleep 1\n' > "$CFG/agent-usage/statusline-original.sh"
+echo '{"session_id":"s-8","rate_limits":{}}' | HOME="$DIR/home" timeout -s KILL 0.3 "$WRAP" >/dev/null 2>&1 || true
+[ -f "$CAP/s-8.json" ] || fail "killed render lost its capture"; ok
+echo '{"session_id":"s-9"}' | HOME="$DIR/home" timeout -s KILL 0.3 "$WRAP" >/dev/null 2>&1 || true
+[ -z "$(find "$CAP" -name '.tmp.*')" ] || fail "killed render left a temp file"; ok
+# a temp file orphaned by a kill during the capture itself is pruned by a later render
+rm -f "$CAP"/.tmp.*; : > "$CAP/.tmp.999"; touch -d '10 minutes ago' "$CAP/.tmp.999"
+printf '#!/bin/sh\ncat >/dev/null; echo rendered\n' > "$CFG/agent-usage/statusline-original.sh"
+echo '{"session_id":"s-1","rate_limits":{}}' | HOME="$DIR/home" "$WRAP" >/dev/null
+[ ! -e "$CAP/.tmp.999" ] || fail "orphaned temp file not pruned"; ok
+# the recursion guard renders nothing; it must not run a command that only exists on one machine
+grep -q context-mode "$WRAP" && fail "wrapper hardcodes a personal statusline command"; ok
+out=$(HERDR_STATUSLINE_WRAPPED=1 HOME="$DIR/home" "$WRAP" </dev/null 2>&1) || fail "re-entered wrapper failed"
+[ -z "$out" ] || fail "re-entered wrapper printed: '$out'"; ok
+
+# 9c) a capture's mtime is when its numbers last changed, which is what the widget merges on:
+# an idle session that re-renders old numbers does not touch it; new numbers replace it
+RL1='"rate_limits":{"five_hour":{"used_percentage":10,"resets_at":9999999000},"seven_day":{"used_percentage":20,"resets_at":9999999100}}'
+out=$(echo "{\"session_id\":\"s-7\",\"cost\":1,$RL1,\"version\":\"x\"}" | HOME="$DIR/home" "$WRAP" 2>&1)
+[ "$out" = "rendered" ] || fail "a session's first render printed noise: '$out'"; ok
+touch -d '1 hour ago' "$CAP/s-7.json"; before=$(mtime "$CAP/s-7.json")
+out=$(echo "{\"session_id\":\"s-7\",\"cost\":2,$RL1,\"version\":\"x\"}" | HOME="$DIR/home" "$WRAP")
+[ "$out" = "rendered" ] || fail "unchanged render did not run original: '$out'"; ok
+[ "$(mtime "$CAP/s-7.json")" = "$before" ] || fail "re-render with unchanged rate_limits touched the capture"; ok
+echo "{\"session_id\":\"s-7\",\"cost\":3,${RL1/:20,/:21,},\"version\":\"x\"}" | HOME="$DIR/home" "$WRAP" >/dev/null
+grep -q '"used_percentage":21' "$CAP/s-7.json" || fail "changed rate_limits not published"; ok
+[ "$(mtime "$CAP/s-7.json")" != "$before" ] || fail "changed rate_limits kept the old mtime"; ok
+[ -z "$(find "$CAP" -name '.tmp.*')" ] || fail "unchanged render left a temp file"; ok
+
 # 9b) a statusLine that already execs the wrapper must not be saved as original (fork bomb)
 CFG2="$DIR/herdr2"; mkdir -p "$CFG2" "$DIR/home2"
 cat > "$CFG2/config.toml" <<'EOF'
@@ -173,10 +216,11 @@ env HOME="$DIR/home2" HERDR_CONFIG_DIR="$CFG2" CLAUDE_SETTINGS="$DIR/settings-lo
 grep -q statusline-wrapper.sh "$CFG2/agent-usage/statusline-original.sh" && fail "original.sh still execs the wrapper"; ok
 grep -q 'context-mode statusline' "$CFG2/agent-usage/statusline-original.sh" || fail "expected else-exec fallback as original"; ok
 python3 -c 'import json,sys; c=json.load(open(sys.argv[1]))["command"]; assert "statusline-wrapper.sh" not in c, c' "$CFG2/agent-usage/statusline-original.json" || fail "original.json kept the recursive command"; ok
-timeout 2 env HOME="$DIR/home2" "$CFG2/agent-usage/statusline-wrapper.sh" </dev/null
-[ $? -ne 124 ] || fail "wrapper timed out (fork bomb)"; ok
+rc=0; timeout 2 env HOME="$DIR/home2" "$CFG2/agent-usage/statusline-wrapper.sh" </dev/null >/dev/null 2>&1 || rc=$?
+[ "$rc" -ne 124 ] || fail "wrapper timed out (fork bomb)"; ok
 
-# 10) uninstall restores both files' content and removes the install dir, including the Alibaba login
+# 10) uninstall restores both files' content and removes the install dir, including the Alibaba login and quota cache
+printf '{}' > "$CFG/agent-usage/quota-cache.json"
 printf '{}' > "$CFG/agent-usage/alibaba-session.json"; : > "$CFG/agent-usage/alibaba-session.json.lock"
 inst uninstall.sh
 cmp -s "$CFG/config.toml" "$DIR/config.orig" || { diff "$DIR/config.orig" "$CFG/config.toml"; fail "config.toml not restored"; }; ok
@@ -456,6 +500,32 @@ out=$(AUC="$DIR/ali-off.toml" CSF=$DIR/none CSD=$DIR/none QCF="$DIR/ali-off-cach
 [ "$out" = "" ] || fail "disabled alibaba: got '$out'"; ok
 [ ! -e "$DIR/ali-fetched-off" ] || fail "disabled alibaba was fetched"; ok
 
+# 41) a provider whose response makes the parser raise is omitted; the others still render
+printf '%s\n' '{"success":true,"data":{"limits":[{"type":"TOKENS_LIMIT","unit":[],"number":5}]}}' > "$DIR/zai-hostile.json"
+out=$(ZFC="cat $DIR/zai-hostile.json" QCF="$DIR/hostile-cache.json" run 2>/dev/null || true)
+[ "$out" = "claude 12%/30% │ codex 29%/24%" ] || fail "raising provider blanked the bar: got '$out'"; ok
+
+# 42) a cache that cannot be written does not hide a segment that was just fetched
+out=$(CSF=$DIR/none CSD=$DIR/none GFC="cat $DIR/grok.json" QCF="/proc/nope/quota.json" run 2>/dev/null || true)
+[ "$out" = "grok -/50%" ] || fail "unwritable cache: got '$out'"; ok
+
+# 43) a failed quota call is not retried for 5 minutes, then is; a later success shows
+GFAIL="echo x >> $DIR/grok-calls; exit 1"
+for n in 0 60; do NOW=$((T0 + n)) CSF=$DIR/none CSD=$DIR/none GFC="$GFAIL" QCF="$DIR/backoff-cache.json" run >/dev/null; done
+[ "$(wc -l < "$DIR/grok-calls")" = "1" ] || fail "failed call retried inside the back-off"; ok
+NOW=$((T0 + 400)) CSF=$DIR/none CSD=$DIR/none GFC="$GFAIL" QCF="$DIR/backoff-cache.json" run >/dev/null
+[ "$(wc -l < "$DIR/grok-calls")" = "2" ] || fail "failed call not retried after the back-off"; ok
+out=$(NOW=$((T0 + 800)) CSF=$DIR/none CSD=$DIR/none GFC="cat $DIR/grok.json" QCF="$DIR/backoff-cache.json" run)
+[ "$out" = "grok -/50%" ] || fail "recovery after back-off: got '$out'"; ok
+
+# 44) a provider still running at the tick budget falls back to its cache; the rest print on time
+python3 -c 'import json,sys; json.dump({"grok":{"short":None,"long":25,"short_resets_at":None,"long_resets_at":None,"fetched_at":float(sys.argv[1])}}, open(sys.argv[2],"w"))' "$((T0 - 7 * 3600))" "$DIR/late-cache.json"
+start=$(date +%s.%N)
+out=$(AGENT_USAGE_BUDGET_SECS=0.6 GFC="sleep 1.5; cat $DIR/grok.json" QCF="$DIR/late-cache.json" run)
+took=$(python3 -c 'import sys; print(float(sys.argv[2]) - float(sys.argv[1]))' "$start" "$(date +%s.%N)")
+[ "$out" = "claude 12%/30% │ codex 29%/24% │ grok -/25%*" ] || fail "tick budget: got '$out'"; ok
+python3 -c 'import sys; assert float(sys.argv[1]) < 1.2, sys.argv[1]' "$took" || fail "tick budget took ${took}s"; ok
+
 # Fake Alibaba endpoints on one loopback port: console gateway, OAuth (/v1/token, /v1/exchange),
 # and ModelStudio GenerateCLIAccessToken. The server recomputes the ACS3 signature with the STS
 # secret, so a signing bug fails the test. It records requests and exits when $DIR/ali-stop exists.
@@ -581,12 +651,21 @@ out=$(ASF="$DIR/ali-s3.json" QCF="$DIR/ali-n3-cache.json" ali_run)
 [ "$(python3 -c 'import json,sys; print(",".join(json.loads(l)["kind"] for l in open(sys.argv[1])))' "$DIR/ali-requests.jsonl")" = "console,exchange,mint,console" ] || fail "alibaba valid access skipped refresh"; ok
 : > "$DIR/ali-requests.jsonl"
 
-# 38) a dead refresh token omits the segment (no cache) and leaves the session as it was
+# 38) a refresh token the OAuth server rejects shows "ali !" (run alibaba-login) and leaves the session as it was
 python3 -c 'import json,sys; json.dump({"site":"international","access_token":"at-x","access_expires_at":0,"refresh_token":"rt-dead","console_token":"old-console"}, open(sys.argv[1],"w"))' "$DIR/ali-s4.json"
 before=$(cat "$DIR/ali-s4.json")
 out=$(ASF="$DIR/ali-s4.json" QCF="$DIR/ali-n4-cache.json" ali_run)
-[ "$out" = "" ] || fail "alibaba dead refresh: got '$out'"; ok
+[ "$out" = "ali !" ] || fail "alibaba dead refresh: got '$out'"; ok
 [ "$(cat "$DIR/ali-s4.json")" = "$before" ] || fail "alibaba dead refresh rewrote the session"; ok
+: > "$DIR/ali-requests.jsonl"
+# the marker is remembered: the next tick shows it without calling Alibaba again
+out=$(ASF="$DIR/ali-s4.json" QCF="$DIR/ali-n4-cache.json" ali_run)
+[ "$out" = "ali !" ] || fail "alibaba login marker not cached: got '$out'"; ok
+[ ! -s "$DIR/ali-requests.jsonl" ] || fail "alibaba retried inside the back-off"; ok
+# an OAuth server that cannot be reached is an outage, not a lost login: no marker
+ali_session "$DIR/ali-s5.json" old-console 0
+out=$(CSF=$DIR/none CSD=$DIR/none AFC="" AOU="http://127.0.0.1:1" AAU="$ALI/auth" ACU="$ALI" AMU="$ALI" ASF="$DIR/ali-s5.json" QCF="$DIR/ali-n5-cache.json" run)
+[ "$out" = "" ] || fail "alibaba unreachable oauth: got '$out'"; ok
 : > "$DIR/ali-requests.jsonl"
 
 # 39) alibaba-import-bl copies an existing Bailian CLI login into the session file (0600), printing no token
@@ -648,4 +727,5 @@ PY
 ok
 touch "$DIR/ali-stop"
 
+[ "$failed" = 0 ] || { echo "FAILED"; exit 1; }
 echo "PASS ($pass/$pass)"

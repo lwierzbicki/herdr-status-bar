@@ -54,12 +54,19 @@ def write_wrapper():
     # One capture per session: concurrent sessions would otherwise overwrite each other, and
     # an idle one carries stale numbers. A new session (/clear) renders before its first API
     # response, without rate_limits; that is not published. Captures idle >7 days are pruned.
+    # Claude Code kills a running statusline when a newer render starts, so the capture is
+    # published before the original runs and the temp file is unlinked before the exec (the
+    # original reads it through fd 3). A kill during the capture itself can still orphan a
+    # temp file; those are pruned after 5 minutes.
+    # A capture is rewritten only when its rate_limits differ from the published ones, so its
+    # mtime is when the numbers last changed. The widget merges sessions on that: an idle
+    # session re-rendering old numbers must not look fresh.
     with open(wrapper, "w") as f:
         f.write(
             "#!/bin/sh\n"
-            "# agent-usage: capture statusline stdin per session (private tmp, publish after render)\n"
+            "# agent-usage: capture statusline stdin per session, then exec the original statusline\n"
             'if [ -n "$HERDR_STATUSLINE_WRAPPED" ]; then\n'
-            "  exec context-mode statusline\n"
+            "  exit 0  # the original statusline runs this wrapper again: render nothing, do not loop\n"
             "fi\n"
             "HERDR_STATUSLINE_WRAPPED=1\n"
             "export HERDR_STATUSLINE_WRAPPED\n"
@@ -67,11 +74,25 @@ def write_wrapper():
             'd="$HOME/.claude/.agent-usage"\n'
             'mkdir -p "$d"\n'
             'tmp="$d/.tmp.$$"\n'
+            "trap 'rm -f \"$tmp\"' EXIT\n"
+            "trap 'exit 143' HUP INT TERM\n"
             'cat > "$tmp"\n'
-            f'{shlex.quote(orig_sh)} < "$tmp"\n'
             'id=$(grep -o \'"session_id": *"[A-Za-z0-9_-]*"\' "$tmp" | head -n 1 | sed \'s/.*"\\([A-Za-z0-9_-]*\\)"$/\\1/\')\n'
-            'if [ -n "$id" ] && grep -q \'"rate_limits": *{\' "$tmp"; then mv -f "$tmp" "$d/$id.json"; else rm -f "$tmp"; fi\n'
-            'find "$d" -name \'*.json\' -mtime +7 -delete 2>/dev/null\n'
+            "rl() { tr -d '\\n' 2>/dev/null < \"$1\" | sed -n "
+            r"""'s/.*\("rate_limits": *{\("[a-z_]*": *{[^}]*},\{0,1\} *\)*}\).*/\1/p'; }"""
+            "\n"
+            'new=$(rl "$tmp")\n'
+            'if [ -n "$id" ] && [ -n "$new" ] && [ "$new" = "$(rl "$d/$id.json")" ]; then\n'
+            '  exec 3< "$tmp"\n'
+            '  rm -f "$tmp"\n'
+            'elif [ -n "$id" ] && grep -q \'"rate_limits": *{\' "$tmp"; then\n'
+            '  mv -f "$tmp" "$d/$id.json" && exec 3< "$d/$id.json"\n'
+            "else\n"
+            '  exec 3< "$tmp"\n'
+            '  rm -f "$tmp"\n'
+            "fi\n"
+            'find "$d" -maxdepth 1 \\( -name \'*.json\' -mtime +7 -o -name \'.tmp.*\' -mmin +5 \\) -delete 2>/dev/null\n'
+            f"exec {shlex.quote(orig_sh)} <&3 3<&-\n"
         )
     os.chmod(wrapper, 0o700)
 

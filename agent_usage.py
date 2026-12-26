@@ -4,7 +4,8 @@
 Output: "claude 12%/30% │ codex 29%/24% │ grok -/50% │ go 40%/75% │ zai 12%/40% │ ali 5%/22%"
         (5-hour/weekly used %; grok credits are the weekly window only)
 - claude:  per-session statusline captures (~/.claude/.agent-usage/<session>.json) written by
-           statusline-wrapper.sh, merged per window across concurrent sessions
+           statusline-wrapper.sh, merged per window across concurrent sessions (the capture
+           whose numbers changed last wins)
 - codex:   last rate_limits event in the newest ~/.codex/sessions/**/*.jsonl; only the
            file tail is read, so multi-hundred-MB session logs stay cheap
 - grok:    CLI billing call. Token from ~/.grok/auth.json, else OpenCode's xai OAuth entry
@@ -14,11 +15,14 @@ Output: "claude 12%/30% │ codex 29%/24% │ grok -/50% │ go 40%/75% │ zai 
            It needs a console login, which the model key cannot supply; `agent_usage.py
            alibaba-login` does the OAuth login natively (or `alibaba-import-bl` copies an
            existing Bailian CLI login). The console token is re-minted on expiry.
-Quota calls are cached 5 minutes (percents only, 0600) and refresh in parallel.
-Missing or unparsable segments are omitted silently; '*' marks stale data
-(claude 6h, codex 24h, quota cache 6h).
+Quota calls are cached 5 minutes (percents only, 0600) and refresh in parallel; a failed
+call is not retried for 5 minutes. Missing, unparsable, or raising segments are omitted
+silently; '*' marks stale data (claude 6h, codex 24h, quota cache 6h); "ali !" means the
+Alibaba login was rejected (run alibaba-login). A provider still running at the tick budget
+(4.7 s, under herdr's 5 s kill) is shown from its cache so the others print on time.
 Providers are toggled in ~/.config/herdr/agent-usage.toml (missing key = on).
 Test overrides: CLAUDE_STATUS_DIR, CODEX_SESSIONS_DIR, NOW_EPOCH, AGENT_USAGE_CONFIG,
+                AGENT_USAGE_BUDGET_SECS,
                 GROK_AUTH_FILE, OPENCODE_AUTH_FILE, QUOTA_CACHE_FILE,
                 GROK_FETCH_CMD, OPENCODE_GO_FETCH_CMD, ZAI_FETCH_CMD,
                 ALIBABA_TOKEN_PLAN_FETCH_CMD, ALIBABA_SESSION_FILE,
@@ -42,7 +46,6 @@ import threading
 import time
 import urllib.parse
 import uuid
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -55,14 +58,34 @@ CODEX_TAIL_MAX = 8 * 1024 * 1024  # never read more than this from the end of on
 CODEX_LIMIT_IDS = (None, "codex")  # skip other limit families (e.g. "premium")
 PROVIDERS = ("claude", "codex", "grok", "opencode_go", "zai", "alibaba")
 QUOTA_FRESH_SECS = 5 * 60
+QUOTA_RETRY_SECS = 5 * 60  # a failed call is not repeated sooner than this
 QUOTA_STALE_SECS = 6 * 3600
 QUOTA_TIMEOUT_SECS = 2
+TICK_BUDGET_SECS = 4.7  # herdr kills a tick at 5 s; print what is ready before that
+TICK_NET_MARGIN_SECS = 0.3  # network calls stop this long before the budget, so progress is saved
+_START = time.monotonic()
+_deadline: float | None = None  # monotonic end of network time; None outside a widget tick (login)
 QUOTA_MAX_BYTES = 64 * 1024
 ALIBABA_TIMEOUT_SECS = 4
 _CACHE_LOCK = threading.Lock()
 GROK_BILLING_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits"
 OPENCODE_GO_USAGE_URL = "https://opencode.ai/zen/go/v1/usage"
 ZAI_QUOTA_URL = "https://api.z.ai/api/monitor/usage/quota/limit"
+
+
+class NoCredentials(Exception):
+    """No login for this provider. Nothing was called, so there is nothing to back off from."""
+
+
+class LoginNeeded(Exception):
+    """The provider rejected the stored login; only the user signing in again fixes it."""
+
+
+def remaining(cap: float) -> float:
+    """A network timeout: `cap`, cut to what is left of the tick."""
+    if _deadline is None:
+        return cap
+    return max(0.1, min(cap, _deadline - time.monotonic()))
 
 
 def now() -> float:
@@ -117,19 +140,24 @@ def segment(label: str, short, long, stale: bool) -> str | None:
 # ---------- claude ----------
 
 def latest_window(windows) -> dict | None:
-    """Merge one window across sessions: the newest window wins; within one window
-    (resets_at within CLAUDE_SAME_WINDOW_SECS) the highest usage wins, since usage only grows."""
-    best = None
-    for window in windows:
+    """Merge one window across sessions, from (window, capture mtime) pairs: the newest window
+    wins; within one window (resets_at within CLAUDE_SAME_WINDOW_SECS) the capture written last
+    wins. Not the highest: usage can drop inside a window (limits reset early, account switched),
+    and a maximum would then stick until the window ends. The wrapper rewrites a capture only
+    when its numbers change, so mtime is the age of the data, not of the last render."""
+    seen = []
+    for window, mtime in windows:
         if not isinstance(window, dict):
             continue
         value, resets_at = number(window.get("used_percentage")), number(window.get("resets_at"))
-        if value is None or resets_at is None:
-            continue
-        if best is None or resets_at > best[1] + CLAUDE_SAME_WINDOW_SECS \
-                or (abs(resets_at - best[1]) <= CLAUDE_SAME_WINDOW_SECS and value > best[0]):
-            best = (value, resets_at)
-    return None if best is None else {"used_percentage": best[0], "resets_at": best[1]}
+        if value is not None and resets_at is not None:
+            seen.append((resets_at, mtime, value))
+    if not seen:
+        return None
+    newest_reset = max(resets_at for resets_at, _, _ in seen)
+    _, value, resets_at = max((mtime, value, resets_at) for resets_at, mtime, value in seen
+                              if newest_reset - resets_at <= CLAUDE_SAME_WINDOW_SECS)
+    return {"used_percentage": value, "resets_at": resets_at}
 
 
 def claude_segment() -> str | None:
@@ -144,12 +172,12 @@ def claude_segment() -> str | None:
             continue
         limits = data.get("rate_limits") if isinstance(data, dict) else None
         if isinstance(limits, dict):
-            captures.append(limits)
+            captures.append((limits, mtime))
             newest = max(newest, mtime)
     if not captures:
         return None
-    five_hour = used(latest_window(c.get("five_hour") for c in captures), "used_percentage")
-    seven_day = used(latest_window(c.get("seven_day") for c in captures), "used_percentage")
+    five_hour = used(latest_window((c.get("five_hour"), m) for c, m in captures), "used_percentage")
+    seven_day = used(latest_window((c.get("seven_day"), m) for c, m in captures), "used_percentage")
     return segment("claude", five_hour, seven_day, now() - newest > CLAUDE_STALE_SECS)
 
 
@@ -227,7 +255,7 @@ def fetch_cmd(name: str):
     if not override:
         return None
     try:
-        proc = subprocess.run(["bash", "-c", override], capture_output=True, text=True, timeout=2)
+        proc = subprocess.run(["bash", "-c", override], capture_output=True, text=True, timeout=remaining(2))
     except (OSError, subprocess.TimeoutExpired):
         return None
     if proc.returncode != 0 or not proc.stdout.strip():
@@ -260,8 +288,9 @@ def quota_cache_path() -> Path:
     return Path(os.environ.get("QUOTA_CACHE_FILE") or Path.home() / ".config/herdr/agent-usage/quota-cache.json")
 
 
-def write_quota(name: str, short, long, short_resets_at=None, long_resets_at=None) -> None:
-    """Percents and reset times only. Never the token or the raw response."""
+def update_quota(name: str, **fields) -> None:
+    """Merge fields into one provider's cache entry. Percents, reset times, and timestamps
+    only; never the token or the raw response. A cache that cannot be written is not an error."""
     path = quota_cache_path()
     with _CACHE_LOCK:
         try:
@@ -270,19 +299,16 @@ def write_quota(name: str, short, long, short_resets_at=None, long_resets_at=Non
             current = {}
         if not isinstance(current, dict):
             current = {}
-        current[name] = {
-            "short": short,
-            "long": long,
-            "short_resets_at": short_resets_at,
-            "long_resets_at": long_resets_at,
-            "fetched_at": now(),
-        }
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(json.dumps(current))
-        os.chmod(tmp, 0o600)
-        tmp.replace(path)
-        os.chmod(path, 0o600)
+        entry = current.get(name) if isinstance(current.get(name), dict) else {}
+        current[name] = {**entry, **fields}
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps(current))
+            os.chmod(tmp, 0o600)
+            tmp.replace(path)
+        except OSError:
+            pass
 
 
 def read_quota(name: str) -> dict | None:
@@ -325,6 +351,8 @@ def window_resets_at(window) -> float | None:
 def cached_segment(label: str, entry: dict | None) -> str | None:
     if entry is None:
         return None
+    if entry.get("needs_login") is True:
+        return f"{label} !"
     fetched = number(entry.get("fetched_at"))
     stale = fetched is None or now() - fetched > QUOTA_STALE_SECS
     short = used({"used_percentage": entry.get("short"), "resets_at": entry.get("short_resets_at")}, "used_percentage")
@@ -332,12 +360,39 @@ def cached_segment(label: str, entry: dict | None) -> str | None:
     return segment(label, short, long, stale)
 
 
-def fresh_quota(name: str) -> dict | None:
+def quota_fallback(name: str, label: str, fix=None) -> str | None:
     entry = read_quota(name)
-    fetched = number(entry.get("fetched_at")) if entry else None
-    if fetched is None or now() - fetched >= QUOTA_FRESH_SECS:
-        return None
-    return entry
+    return cached_segment(label, fix(entry) if fix else entry)
+
+
+def quota_segment(name: str, label: str, windows, fix=None) -> str | None:
+    """One cached quota provider. `windows()` fetches and returns (short, long, short_resets_at,
+    long_resets_at) in percent and epoch seconds, or None when the call or its payload failed.
+    `fix` adapts a cache entry written by an older version."""
+    entry = read_quota(name) or {}
+    current = now()
+    fetched, failed = number(entry.get("fetched_at")), number(entry.get("failed_at"))
+    if (fetched is not None and current - fetched < QUOTA_FRESH_SECS) \
+            or (failed is not None and abs(current - failed) < QUOTA_RETRY_SECS):
+        return quota_fallback(name, label, fix)
+    try:
+        parsed = windows()
+    except NoCredentials:
+        return None if entry.get("needs_login") is True else quota_fallback(name, label, fix)
+    except LoginNeeded:
+        update_quota(name, failed_at=current, needs_login=True)
+        return f"{label} !"
+    except Exception:  # a payload shape nobody planned for must not take the other segments down
+        parsed = None
+    if parsed is None:
+        update_quota(name, failed_at=current)
+        return quota_fallback(name, label, fix)
+    short, long, short_resets, long_resets = parsed
+    update_quota(name, short=short, long=long, short_resets_at=short_resets, long_resets_at=long_resets,
+                 fetched_at=current, failed_at=None, needs_login=False)
+    shown_short = used({"used_percentage": short, "resets_at": short_resets}, "used_percentage")
+    shown_long = used({"used_percentage": long, "resets_at": long_resets}, "used_percentage")
+    return segment(label, shown_short, shown_long, False)
 
 
 def http_get(url: str, headers: dict) -> dict | None:
@@ -345,8 +400,11 @@ def http_get(url: str, headers: dict) -> dict | None:
 
 
 def http_request(method: str, url: str, headers: dict, body: str | None = None,
-                 timeout: float = QUOTA_TIMEOUT_SECS) -> dict | None:
-    """A JSON object from a 200 response, else None. Plain HTTP is allowed only on loopback (tests)."""
+                 timeout: float | None = None, status: list | None = None) -> dict | None:
+    """A JSON object from a 200 response, else None. Plain HTTP is allowed only on loopback (tests).
+    `status` receives the HTTP status, so a caller can tell a rejection from an outage."""
+    if timeout is None:
+        timeout = remaining(QUOTA_TIMEOUT_SECS)
     parsed = urllib.parse.urlsplit(url)
     host = parsed.hostname
     if parsed.scheme == "https" and host:
@@ -361,6 +419,8 @@ def http_request(method: str, url: str, headers: dict, body: str | None = None,
     try:
         connection.request(method, path, body=body.encode() if body is not None else None, headers=headers)
         response = connection.getresponse()
+        if status is not None:
+            status.append(response.status)
         if response.status != 200:
             response.read(QUOTA_MAX_BYTES)
             return None
@@ -430,7 +490,7 @@ def grok_fetch():
         return fetch_cmd("GROK_FETCH_CMD")
     token = grok_token()
     if not token:
-        return None
+        raise NoCredentials
     return http_get(os.environ.get("GROK_BILLING_URL") or GROK_BILLING_URL, {
         "Authorization": f"Bearer {token}",
         "x-xai-token-auth": "xai-grok-cli",
@@ -449,15 +509,9 @@ def grok_weekly(entry: dict | None) -> dict | None:
     return moved
 
 
-def grok_segment() -> str | None:
-    cached = fresh_quota("grok")
-    if cached is not None:
-        return cached_segment("grok", grok_weekly(cached))
+def grok_windows():
     percent = grok_percent(grok_fetch())
-    if percent is None:
-        return cached_segment("grok", grok_weekly(read_quota("grok")))
-    write_quota("grok", None, percent)
-    return segment("grok", None, percent, False)
+    return None if percent is None else (None, percent, None, None)
 
 
 # ---------- opencode go ----------
@@ -495,30 +549,22 @@ def opencode_go_fetch():
         return fetch_cmd("OPENCODE_GO_FETCH_CMD")
     token = opencode_go_token()
     if not token:
-        return None
+        raise NoCredentials
     return http_get(os.environ.get("OPENCODE_GO_USAGE_URL") or OPENCODE_GO_USAGE_URL, {
         "Authorization": f"Bearer {token}",
         "Accept": "application/json",
     })
 
 
-def opencode_go_segment() -> str | None:
-    cached = fresh_quota("opencode_go")
-    if cached is not None:
-        return cached_segment("go", cached)
+def opencode_go_windows():
     payload = opencode_go_fetch()
     usage = payload.get("usage") if isinstance(payload, dict) else None
     rolling = usage.get("rolling") if isinstance(usage, dict) else None
     weekly = usage.get("weekly") if isinstance(usage, dict) else None
-    short = window_percent(rolling)
-    long = window_percent(weekly)
-    short_resets, long_resets = window_resets_at(rolling), window_resets_at(weekly)
+    short, long = window_percent(rolling), window_percent(weekly)
     if short is None and long is None:
-        return cached_segment("go", read_quota("opencode_go"))
-    write_quota("opencode_go", short, long, short_resets, long_resets)
-    shown_short = used({"used_percentage": short, "resets_at": short_resets}, "used_percentage")
-    shown_long = used({"used_percentage": long, "resets_at": long_resets}, "used_percentage")
-    return segment("go", shown_short, shown_long, False)
+        return None
+    return short, long, window_resets_at(rolling), window_resets_at(weekly)
 
 
 # ---------- z.ai ----------
@@ -577,25 +623,11 @@ def zai_fetch():
         return fetch_cmd("ZAI_FETCH_CMD")
     token = zai_token()
     if not token:
-        return None
+        raise NoCredentials
     return http_get(os.environ.get("ZAI_QUOTA_URL") or ZAI_QUOTA_URL, {
         "Authorization": f"Bearer {token}",
         "Accept": "application/json",
     })
-
-
-def zai_segment() -> str | None:
-    cached = fresh_quota("zai")
-    if cached is not None:
-        return cached_segment("zai", cached)
-    parsed = zai_windows(zai_fetch())
-    if parsed is None:
-        return cached_segment("zai", read_quota("zai"))
-    short, long, short_resets, long_resets = parsed
-    write_quota("zai", short, long, short_resets, long_resets)
-    shown_short = used({"used_percentage": short, "resets_at": short_resets}, "used_percentage")
-    shown_long = used({"used_percentage": long, "resets_at": long_resets}, "used_percentage")
-    return segment("zai", shown_short, shown_long, False)
 
 
 # ---------- alibaba token plan ----------
@@ -623,14 +655,10 @@ ALIBABA_ENDPOINTS = {
 }
 
 
-ALIBABA_BUDGET_SECS = 4.5  # herdr kills a tick at 5 s; a cut-off refresh resumes next tick
-_alibaba_deadline: float | None = None  # None outside a widget fetch (login has no budget)
-
-
 def alibaba_timeout() -> float:
-    if _alibaba_deadline is None:
-        return ALIBABA_TIMEOUT_SECS
-    return max(0.1, min(ALIBABA_TIMEOUT_SECS, _alibaba_deadline - time.monotonic()))
+    """A console-token refresh is four sequential calls to Singapore, about 4 s measured. One cut
+    off by the tick deadline has saved its progress and finishes on the next tick."""
+    return remaining(ALIBABA_TIMEOUT_SECS)
 
 
 def alibaba_endpoint(name: str) -> str:
@@ -699,7 +727,8 @@ def alibaba_usage_payload(response) -> tuple[dict | None, bool]:
     return (payload, False) if isinstance(payload, dict) else (None, False)
 
 
-def alibaba_oauth(path: str, form: dict | None = None, bearer: str | None = None) -> dict | None:
+def alibaba_oauth(path: str, form: dict | None = None, bearer: str | None = None,
+                  status: list | None = None) -> dict | None:
     headers = {"Accept": "application/json"}
     body = None
     if form is not None:
@@ -708,7 +737,7 @@ def alibaba_oauth(path: str, form: dict | None = None, bearer: str | None = None
     if bearer:
         headers["Authorization"] = f"Bearer {bearer}"
         headers["Content-Type"] = "application/json"
-    return http_request("POST", alibaba_endpoint("OAUTH_URL") + path, headers, body, alibaba_timeout())
+    return http_request("POST", alibaba_endpoint("OAUTH_URL") + path, headers, body, alibaba_timeout(), status)
 
 
 def alibaba_tokens(data, session: dict) -> dict | None:
@@ -759,7 +788,8 @@ def alibaba_mint_console(access: str) -> str | None:
 
 
 def alibaba_refresh(rejected: str | None) -> dict | None:
-    """Re-mint the console token under a lock, so concurrent renders do not spend the refresh token twice."""
+    """Re-mint the console token under a lock, so concurrent renders do not spend the refresh token twice.
+    Raises LoginNeeded when the OAuth server rejects the refresh token (HTTP 400/401)."""
     lock_path = alibaba_session_path().with_name(alibaba_session_path().name + ".lock")
     try:
         lock = open(lock_path, "a")
@@ -773,10 +803,13 @@ def alibaba_refresh(rejected: str | None) -> dict | None:
         if session.get("console_token") and session.get("console_token") != rejected:
             return session  # another process already refreshed
         if not session.get("access_token") or (number(session.get("access_expires_at")) or 0) <= now() + 60:
+            status: list = []
             refreshed = alibaba_tokens(alibaba_oauth("/v1/token", form={
                 "grant_type": "refresh_token", "client_id": ALIBABA_CLIENT_ID,
-                "refresh_token": session["refresh_token"]}), session)
+                "refresh_token": session["refresh_token"]}, status=status), session)
             if refreshed is None:
+                if status and status[0] in (400, 401):
+                    raise LoginNeeded
                 return None
             session = refreshed
             alibaba_save_session(session)  # a rotated refresh token must survive a failed mint
@@ -789,26 +822,21 @@ def alibaba_refresh(rejected: str | None) -> dict | None:
 
 
 def alibaba_fetch():
-    global _alibaba_deadline
     if os.environ.get("ALIBABA_TOKEN_PLAN_FETCH_CMD"):
         return fetch_cmd("ALIBABA_TOKEN_PLAN_FETCH_CMD")
     session = alibaba_load_session()
     if session is None:
-        return None
-    _alibaba_deadline = time.monotonic() + ALIBABA_BUDGET_SECS
-    try:
-        token = session.get("console_token") if isinstance(session.get("console_token"), str) else None
-        if token:
-            payload, needs_login = alibaba_usage_payload(alibaba_console_call(token))
-            if payload is not None or not needs_login:
-                return payload
-        session = alibaba_refresh(token)
-        if session is None or _alibaba_deadline - time.monotonic() < 0.3:
-            return None  # the saved token is used next tick
-        payload, _ = alibaba_usage_payload(alibaba_console_call(session["console_token"]))
-        return payload
-    finally:
-        _alibaba_deadline = None
+        raise NoCredentials
+    token = session.get("console_token") if isinstance(session.get("console_token"), str) else None
+    if token:
+        payload, needs_login = alibaba_usage_payload(alibaba_console_call(token))
+        if payload is not None or not needs_login:
+            return payload
+    session = alibaba_refresh(token)
+    if session is None or (_deadline is not None and _deadline - time.monotonic() < 0.3):
+        return None  # the saved token is used next tick
+    payload, _ = alibaba_usage_payload(alibaba_console_call(session["console_token"]))
+    return payload
 
 
 def b64url(raw: bytes) -> str:
@@ -888,6 +916,7 @@ def alibaba_login(args: list[str]) -> int:
         print("alibaba-login: signed in, but minting the console token failed", file=sys.stderr)
         return 1
     alibaba_save_session({**session, "console_token": console})
+    update_quota("alibaba", failed_at=None, needs_login=False)  # fetch on the next tick
     print(f"alibaba-login: saved {alibaba_session_path()}", file=sys.stderr)
     return 0
 
@@ -920,6 +949,7 @@ def alibaba_import_bl() -> int:
         "refresh_token": stored["refreshToken"],
         "console_token": console,
     })
+    update_quota("alibaba", failed_at=None, needs_login=False)  # fetch on the next tick
     print(f"alibaba-import-bl: saved {alibaba_session_path()}", file=sys.stderr)
     return 0
 
@@ -950,42 +980,55 @@ def alibaba_windows(payload):
     return short, long, alibaba_reset(payload, "per5Hour"), alibaba_reset(payload, long_key)
 
 
-def alibaba_segment() -> str | None:
-    cached = fresh_quota("alibaba")
-    if cached is not None:
-        return cached_segment("ali", cached)
-    parsed = alibaba_windows(alibaba_fetch())
-    if parsed is None:
-        return cached_segment("ali", read_quota("alibaba"))
-    short, long, short_resets, long_resets = parsed
-    write_quota("alibaba", short, long, short_resets, long_resets)
-    shown_short = used({"used_percentage": short, "resets_at": short_resets}, "used_percentage")
-    shown_long = used({"used_percentage": long, "resets_at": long_resets}, "used_percentage")
-    return segment("ali", shown_short, shown_long, False)
+QUOTA_PROVIDERS = (  # config key, label, windows(), fix for old cache entries
+    ("grok", "grok", grok_windows, grok_weekly),
+    ("opencode_go", "go", opencode_go_windows, None),
+    ("zai", "zai", lambda: zai_windows(zai_fetch()), None),
+    ("alibaba", "ali", lambda: alibaba_windows(alibaba_fetch()), None),
+)
+_PENDING = object()
 
 
 def main() -> None:
+    """Every segment runs in its own daemon thread. One that raises is omitted; one still
+    running at the tick budget is abandoned and shown from its cache."""
+    global _deadline
+    budget = float(os.environ.get("AGENT_USAGE_BUDGET_SECS") or TICK_BUDGET_SECS)
+    _deadline = _START + budget - TICK_NET_MARGIN_SECS
     flags = enabled()
-    parts = []
+    jobs = []  # (segment function, what to show if it is not done in time)
     if flags["claude"]:
-        parts.append(claude_segment())
+        jobs.append((claude_segment, None))
     if flags["codex"]:
-        parts.append(codex_segment())
-    quota = []
-    if flags["grok"]:
-        quota.append(grok_segment)
-    if flags["opencode_go"]:
-        quota.append(opencode_go_segment)
-    if flags["zai"]:
-        quota.append(zai_segment)
-    if flags["alibaba"]:
-        quota.append(alibaba_segment)
-    if len(quota) > 1:
-        with ThreadPoolExecutor(max_workers=len(quota)) as pool:
-            parts.extend(pool.map(lambda fn: fn(), quota))
-    else:
-        parts.extend(fn() for fn in quota)
-    print(" │ ".join(text for text in parts if text))
+        jobs.append((codex_segment, None))
+    for name, label, windows, fix in QUOTA_PROVIDERS:
+        if flags[name]:
+            jobs.append((lambda a=(name, label, windows, fix): quota_segment(*a),
+                         lambda a=(name, label, fix): quota_fallback(*a)))
+    results = [_PENDING] * len(jobs)
+
+    def work(index: int, fn) -> None:
+        try:
+            results[index] = fn()
+        except Exception:
+            results[index] = None
+
+    threads = [threading.Thread(target=work, args=(i, fn), daemon=True) for i, (fn, _) in enumerate(jobs)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(max(0.0, _START + budget - time.monotonic()))
+    parts = []
+    for (_, late), result in zip(jobs, list(results)):
+        if result is _PENDING:
+            try:
+                result = late() if late else None
+            except Exception:
+                result = None
+        parts.append(result)
+    print(" │ ".join(text for text in parts if text), flush=True)
+    if any(thread.is_alive() for thread in threads):
+        os._exit(0)  # do not wait on, or get tripped up by, an abandoned call
 
 
 if __name__ == "__main__":
