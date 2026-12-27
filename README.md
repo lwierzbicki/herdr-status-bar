@@ -66,6 +66,10 @@ bash tests/test.sh
 
 Fixture-only: widget formatting, staleness, tail reading across block boundaries, bounded memory on a ~190 MiB session file, provider toggles, quota parsing, failure back-off, the tick budget, a provider that raises, a statusline render killed mid-flight, the Alibaba login, import, and token-refresh chain against a loopback fake (which re-verifies the ACS3 signature and the PKCE verifier), and install/uninstall round-trips on temporary configs. Quota calls are stubbed; the suite makes no external network requests. The Alibaba refresh chain and `alibaba-import-bl` were also checked once against the live service (2026-12-23); the browser `alibaba-login` was not, and neither was the `ali !` path (it assumes Alibaba answers a dead refresh token with HTTP 400 or 401, as OAuth specifies). The suite needs bash, GNU coreutils, and python3 >= 3.11 (the widget itself runs on 3.9).
 
+## Philosophy
+
+herdr-status-bar is an opinionated, open-source (not open-contribution) project, so external pull requests and suggested code patches or implementations are not needed or accepted (pull requests are restricted to the maintainer). What genuinely helps is opening an [Issue](https://github.com/lwierzbicki/herdr-status-bar/issues) with clear bug reports and reproduction steps, test cases, real-world diagnostics (including the herdr and Python versions, the provider involved, and the status row as rendered, with tokens removed), or feature and design directions. Security problems go through [SECURITY.md](SECURITY.md) instead.
+
 ## Origin and license
 
 herdr-status-bar is derived from [speardragon/herdr-status-ui-bar](https://github.com/speardragon/herdr-status-ui-bar) (MIT, Copyright (c) 2026 speardragon), forked from upstream v0.8.0 at commit `34b509d`. It remains under the MIT License; see [LICENSE](LICENSE), which keeps the upstream copyright notice alongside ours.
