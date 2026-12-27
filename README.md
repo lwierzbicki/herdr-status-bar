@@ -70,6 +70,10 @@ Fixture-only: widget formatting, staleness, tail reading across block boundaries
 
 herdr-status-bar is an opinionated, open-source (not open-contribution) project, so external pull requests and suggested code patches or implementations are not needed or accepted (pull requests are restricted to the maintainer). What genuinely helps is opening an [Issue](https://github.com/lwierzbicki/herdr-status-bar/issues) with clear bug reports and reproduction steps, test cases, real-world diagnostics (including the herdr and Python versions, the provider involved, and the status row as rendered, with tokens removed), or feature and design directions. Security problems go through [SECURITY.md](SECURITY.md) instead.
 
-## Origin and license
+## Acknowledgments
 
-herdr-status-bar is derived from [speardragon/herdr-status-ui-bar](https://github.com/speardragon/herdr-status-ui-bar) (MIT, Copyright (c) 2026 speardragon), forked from upstream v0.8.0 at commit `34b509d`. It remains under the MIT License; see [LICENSE](LICENSE), which keeps the upstream copyright notice alongside ours.
+herdr-status-bar is derived from [speardragon/herdr-status-ui-bar](https://github.com/speardragon/herdr-status-ui-bar), forked from upstream v0.8.0 at commit `34b509d`.
+
+## License
+
+[MIT](LICENSE) © 2026 Lukasz Wierzbicki. Includes code derived from [herdr-status-ui-bar](https://github.com/speardragon/herdr-status-ui-bar) (Copyright (c) 2026 speardragon), also under the MIT License; `LICENSE` keeps that copyright notice alongside ours.
